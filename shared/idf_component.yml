@@ -1,0 +1,4 @@
+dependencies:
+  idf: ">=6.1"
+  espressif/esp_lcd_st77916: "==2.0.2"
+  espressif2022/esp_emote_gfx: "==3.0.5"

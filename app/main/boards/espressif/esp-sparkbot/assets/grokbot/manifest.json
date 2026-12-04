@@ -1,0 +1,230 @@
+{
+  "source_overview_sha256": "f1c0425b79e55396e909beca27314c5aa3ad596d553258e3b69120ee7bd9b17a",
+  "assets": {
+    "idle.gif": {
+      "bytes": 273748,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 6000,
+      "sha256": "15c7f023734476dbbf7063ce404657d8428f759e58e8dc93d5539643b8219853"
+    },
+    "dark_idle.gif": {
+      "bytes": 249355,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 6000,
+      "sha256": "cabd2a68b182e9a12861dff5dcc31820bacd676311f5f46b322f87b1f50b1737"
+    },
+    "thinking.gif": {
+      "bytes": 53886,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 2320,
+      "sha256": "dac34201d372d1077de58943aefa6310aa11e6807720d333aaf5c24cce38470b"
+    },
+    "dark_thinking.gif": {
+      "bytes": 51931,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 2320,
+      "sha256": "fcfc709841b6cf99edd9915a87fe9ea1b024ea01508d41008834000f280fdb55"
+    },
+    "wink.gif": {
+      "bytes": 74208,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1600,
+      "sha256": "0595c18a1b4dea28599085073916608ddad082e7296bc19e129d11c7df5fc5c4"
+    },
+    "dark_wink.gif": {
+      "bytes": 69070,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1600,
+      "sha256": "23fab1727f5edc2c24c2dae44007ba19e00dae871771ea99ccd712bdd9498f14"
+    },
+    "wide.gif": {
+      "bytes": 81031,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "6bc5813583edeb60e7304598ed0ffb4edeb4ac340d4272438c4790f844fa17c2"
+    },
+    "dark_wide.gif": {
+      "bytes": 75903,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "064f1cb137fddac001ce748413d04470ffdc77075dd570a8aa208627c39639f4"
+    },
+    "alert.gif": {
+      "bytes": 33464,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "e6ebbd73716d64995473808483daff6d567b7e27b90701c2d63b48494ae12dbd"
+    },
+    "dark_alert.gif": {
+      "bytes": 32324,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "902063dcebf8b088dd82802b6b5e9b6612c4d25e6faa6442c7bac4e4fd3a4c0e"
+    },
+    "notify.gif": {
+      "bytes": 80833,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "1838dcbe23019147514060e76fbfa4f5ddd71577c641ba1d86964c36bf460fd3"
+    },
+    "dark_notify.gif": {
+      "bytes": 76115,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "ffc00b00890bfffe5f42a9ffc86c348686c6b8178bcecfd882b9df3ad059fd3c"
+    },
+    "exclaim.gif": {
+      "bytes": 31313,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "2b2ad264d0ccbaa72bf1edf893c0df56e75fd9bba32875ace97419a1e0e97202"
+    },
+    "dark_exclaim.gif": {
+      "bytes": 30002,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "6db118e9a8405617a8100443895c06bf0d8d653bc75ef6b1f243f15dec52cdca"
+    },
+    "sleep.gif": {
+      "bytes": 22440,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "5986c4cd599ce77f6c3a4b631e2883ee79a04058aa120b6708bcb29585a5b0a4"
+    },
+    "dark_sleep.gif": {
+      "bytes": 22009,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "33cbd5990e2e51c446bea458eef2c3577ef5323c949011230e678b431eb2e352"
+    },
+    "egg.gif": {
+      "bytes": 63830,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "c213c4d3a9f62712a963002a2ad2e6ac1f9a39f11a3fdca608756c737e485807"
+    },
+    "dark_egg.gif": {
+      "bytes": 60515,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "e1931cc881ad4128e46936abf5e67de2a85edf9b57ee0cba13a690a8d7107978"
+    },
+    "hexagon.gif": {
+      "bytes": 67539,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "da0988c02682824970d215a4199e1f8ee885f879825061f18766e50d1a25409b"
+    },
+    "dark_hexagon.gif": {
+      "bytes": 62870,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "a23e2c064f5836529ebf865b14f846dbfe2a0d3d7034d0d31c29c021662ff87a"
+    },
+    "play.gif": {
+      "bytes": 81040,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "f2d79a5f20e0d0db7b67a1450a80ce4951cf6a4f13a1df9e451fd91c96c09fd4"
+    },
+    "dark_play.gif": {
+      "bytes": 77380,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1520,
+      "sha256": "637ed9f8e403b9b5921641844361b827fb0ca17dd3f5fe3b08b85a10367a968b"
+    },
+    "orbit.gif": {
+      "bytes": 286694,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 2320,
+      "sha256": "24058bf1d41df24fead9c988173f632701772e83ee968cddeea11c1fca629288"
+    },
+    "dark_orbit.gif": {
+      "bytes": 273565,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 2320,
+      "sha256": "459e02ff83ba8fae589b8bf20b12d4c5f930d541ceae4610b63a4eaa9f04a6c4"
+    },
+    "burst.gif": {
+      "bytes": 59362,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 2200,
+      "sha256": "de0cc0c673a7caf8361faac522fccfdd266f88c62764686af0f01d7a8faa417d"
+    },
+    "dark_burst.gif": {
+      "bytes": 56279,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 2200,
+      "sha256": "fee6d6fabe90c388251d335b0233a575d066d8bb66a27cadc661054c96d4a899"
+    },
+    "comet.gif": {
+      "bytes": 54758,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1600,
+      "sha256": "728c8a3d76fdfccf0aed04c90b9a26e56d1ed7b6172ee90165e4dac59c60601b"
+    },
+    "dark_comet.gif": {
+      "bytes": 52609,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1600,
+      "sha256": "9f457d7bbac49d32c724a3b6f37c27fb00be9329423eba08178da0fd74b1954b"
+    },
+    "swirl.gif": {
+      "bytes": 74413,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1000,
+      "sha256": "780cacf683f9444968aed7cb447181e0eb32875747689a9409540d6cad5154f0"
+    },
+    "dark_swirl.gif": {
+      "bytes": 67891,
+      "width": 160,
+      "height": 160,
+      "duration_ms": 1000,
+      "sha256": "772f37686b712b7e2c31526972a43d66c9d0cf039a7d1ad3b4112bbbf90ba390"
+    },
+    "boot.gif": {
+      "bytes": 185926,
+      "width": 240,
+      "height": 240,
+      "duration_ms": 3000,
+      "sha256": "09cc5b535023e46f26127e8482d45fa2cc24719d7498852e15585fde3e373f0d"
+    },
+    "dark_boot.gif": {
+      "bytes": 174913,
+      "width": 240,
+      "height": 240,
+      "duration_ms": 3000,
+      "sha256": "5594073d32766fc22f735c0783c39c80c768e2fcbe3c8fe55bbba1d5ca11d367"
+    }
+  },
+  "total_gif_bytes": 2957216
+}

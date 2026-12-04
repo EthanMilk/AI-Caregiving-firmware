@@ -1,0 +1,33 @@
+{
+    "manufacturer": "espressif",
+    "type": "esp-sparkbot",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "esp-sparkbot",
+            "sdkconfig_append": [
+                "CONFIG_ENABLE_AUTOMATIC_UPDATES=n",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_ESP_CONSOLE_UART_DEFAULT=n",
+                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y",
+                "CONFIG_CAMERA_OV2640=y",
+                "CONFIG_CAMERA_OV2640_AUTO_DETECT_DVP_INTERFACE_SENSOR=y",
+                "CONFIG_CAMERA_OV2640_DVP_YUV422_240X240_25FPS=y"
+            ]
+        },
+        {
+            "name": "esp-sparkbot-blufi",
+            "sdkconfig_append": [
+                "CONFIG_ENABLE_AUTOMATIC_UPDATES=n",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_ESP_CONSOLE_UART_DEFAULT=n",
+                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y",
+                "CONFIG_CAMERA_OV2640=y",
+                "CONFIG_CAMERA_OV2640_AUTO_DETECT_DVP_INTERFACE_SENSOR=y",
+                "CONFIG_CAMERA_OV2640_DVP_YUV422_240X240_25FPS=y",
+                "CONFIG_USE_HOTSPOT_WIFI_PROVISIONING=n",
+                "CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING=y"
+            ]
+        }
+    ]
+}

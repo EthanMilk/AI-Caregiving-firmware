@@ -1,0 +1,11 @@
+app/build/
+app/managed_components/
+app/sdkconfig
+app/sdkconfig.old
+.runtime/
+__pycache__/
+*.log
+*.elf
+*.key
+*.p12
+*.bin

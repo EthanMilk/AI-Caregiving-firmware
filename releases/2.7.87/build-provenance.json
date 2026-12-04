@@ -1,0 +1,20 @@
+{
+  "board": "esp-vocat-s31",
+  "target": "esp32s31",
+  "version": "2.7.87",
+  "imageSha256": "9283baa902bb6cb3abdd398143218ac961190599c9ffd50ac01a17a21ac1be43",
+  "appPartitionOffset": 65536,
+  "rebuiltMainObjects": {
+    "app/main/audio/audio_service.cc": "1976c6fa952e1fa8d1888913ea006dc1a6ca6d210087b40e68bf09efe2f5146d",
+    "app/main/protocols/websocket_protocol.cc": "739de0c088ad8c566dd9456a5ee04b1ee6958fae548957bfb1240a70b90ef53d",
+    "app/main/application.cc": "79963ef5bc4f36200d7edaa80b37e46e02955746f464023fdb71e7c9cb8ab405",
+    "app/main/boards/common/blufi.cpp": "7aae0ba874a05141aad3b9645767e04de79fa00e505987b080d57f3b4077dea4",
+    "app/main/ota.cc": "94ca171de79247736f7637054f8cdaf889caa5abdfa6ab47b0fe58b399615da4",
+    "app/main/protocols/device_auth.cc": "2f83cc6d34030665b026e9712abef7f2010077f5437f2f74a53026463e6f2c37",
+    "app/main/audio/wake_words/custom_wake_word.cc": "00f76a24084f3e881f566e1b41f9c06befaa95ad100ec7bef9629d39c1a1e48f",
+    "app/main/audio/engines/afe_audio_engine.cc": "07bafa7864720ad2b8757c225e40be4232f26487d585a1e34fc44a9bd99b0302",
+    "app/main/boards/common/wifi_board.cc": "c2a75d48fed07c980cc0737006c675eb768f4daecf1f807645852aee5bf815a1",
+    "app/main/boards/espressif/esp-vocat-s31/esp_vocat_s31.cc": "8e7945758a049ee9bcbc7d55ee0d0895427a481f133ed15fb1a5c4b07b6d8f6f",
+    "app/main/boards/espressif/esp-vocat-s31/s31_learning_display.cc": "c3ee1c2893eb1fbc5f3768cd8aa57115e88ea31f0c3d8fee420fecb34610fc8d"
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "voice": "zh_female_vv_uranus_bigtts",
+  "rate": 16000,
+  "clips": [
+    {
+      "id": "line0",
+      "text": "好，我来说。",
+      "samples": 16800,
+      "durationMs": 1050,
+      "sha256": "703166cff97b88a0d21b56d1ffa7f237785ada7c89bb56194cc56bb57c4ec8c5"
+    },
+    {
+      "id": "line1",
+      "text": "我给你讲讲。",
+      "samples": 16102,
+      "durationMs": 1006,
+      "sha256": "bd0cd289efa3f54943823606f83b86bdc428f40045c2a907c3e6d4bff3fea780"
+    },
+    {
+      "id": "line2",
+      "text": "咱们一起看看。",
+      "samples": 15977,
+      "durationMs": 999,
+      "sha256": "e77bec3df98121738023bf302af0fafc4ec799bcff40a31e336c18a7c5a590e7"
+    },
+    {
+      "id": "line3",
+      "text": "嗯，我来解释。",
+      "samples": 17440,
+      "durationMs": 1090,
+      "sha256": "f47c06d0c66f283d3f4d06e14741f0350692f1ac495e00ab6f0657dc90dd5490"
+    },
+    {
+      "id": "line4",
+      "text": "那我说说这个。",
+      "samples": 12480,
+      "durationMs": 780,
+      "sha256": "125cbdb6a0ee574ccd2ba44955ffdebad6331fb6e0cc47ac510bd14f8953341b"
+    }
+  ],
+  "embeddedCues": [
+    {
+      "id": "line0",
+      "candidateOffset": 298496,
+      "candidateSha256": "703166cff97b88a0d21b56d1ffa7f237785ada7c89bb56194cc56bb57c4ec8c5"
+    },
+    {
+      "id": "line1",
+      "candidateOffset": 282392,
+      "candidateSha256": "bd0cd289efa3f54943823606f83b86bdc428f40045c2a907c3e6d4bff3fea780"
+    },
+    {
+      "id": "line2",
+      "candidateOffset": 266412,
+      "candidateSha256": "e77bec3df98121738023bf302af0fafc4ec799bcff40a31e336c18a7c5a590e7"
+    },
+    {
+      "id": "line3",
+      "candidateOffset": 248972,
+      "candidateSha256": "f47c06d0c66f283d3f4d06e14741f0350692f1ac495e00ab6f0657dc90dd5490"
+    },
+    {
+      "id": "line4",
+      "candidateOffset": 236492,
+      "candidateSha256": "125cbdb6a0ee574ccd2ba44955ffdebad6331fb6e0cc47ac510bd14f8953341b"
+    }
+  ],
+  "baseline": "2.7.86",
+  "candidate": "2.7.87",
+  "imageSha256": "9283baa902bb6cb3abdd398143218ac961190599c9ffd50ac01a17a21ac1be43"
+}

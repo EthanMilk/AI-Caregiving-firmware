@@ -1,0 +1,93 @@
+{
+    "manufacturer": "espressif",
+    "type": "esp-vocat-s31",
+    "target": "esp32s31",
+    "preview": true,
+    "builds": [
+        {
+            "name": "esp-vocat-s31",
+            "idf_version": ">=6.1",
+            "sdkconfig_append": [
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"main/boards/espressif/esp-vocat-s31/partitions.csv\"",
+                "CONFIG_ENABLE_AUTOMATIC_UPDATES=n",
+                "CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP=n",
+                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y",
+                "CONFIG_ESP_CONSOLE_SECONDARY_NONE=y",
+                "CONFIG_LOG_COLORS=n",
+                "CONFIG_CAMERA_SC101IOT=y",
+                "CONFIG_CAMERA_SC101IOT_DVP_YUV422_640X480_15FPS=y",
+                "CONFIG_CAMERA_SC101IOT_DVP_DEFAULT_FMT_YUV422_640X480_15FPS=y",
+                "CONFIG_CAMERA_SC101IOT_POWER_ON_DELAY_US=20000",
+                "CONFIG_S31_CAMERA_ELECTRICAL_VERIFIED=n",
+                "CONFIG_S31_CAMERA_SC101_REFERENCE_BENCH=n",
+                "CONFIG_S31_UPLINK_NOISE_SUPPRESSION=n",
+                "CONFIG_OTA_URL=\"http://192.168.0.200:8004/xiaozhi/ota/\""
+            ]
+        },
+        {
+            "name": "esp-vocat-s31-yuanzai",
+            "idf_version": ">=6.1",
+            "sdkconfig_append": [
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_USE_SERVER_AEC=n",
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"main/boards/espressif/esp-vocat-s31/partitions-custom-wake.csv\"",
+                "CONFIG_ENABLE_AUTOMATIC_UPDATES=n",
+                "CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP=n",
+                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y",
+                "CONFIG_ESP_CONSOLE_SECONDARY_NONE=y",
+                "CONFIG_LOG_COLORS=n",
+                "CONFIG_CAMERA_SC101IOT=y",
+                "CONFIG_CAMERA_SC101IOT_DVP_YUV422_640X480_15FPS=y",
+                "CONFIG_CAMERA_SC101IOT_DVP_DEFAULT_FMT_YUV422_640X480_15FPS=y",
+                "CONFIG_CAMERA_SC101IOT_POWER_ON_DELAY_US=20000",
+                "CONFIG_S31_CAMERA_ELECTRICAL_VERIFIED=n",
+                "CONFIG_S31_CAMERA_SC101_REFERENCE_BENCH=n",
+                "CONFIG_S31_UPLINK_NOISE_SUPPRESSION=n",
+                "CONFIG_OTA_URL=\"http://192.168.0.200:8004/xiaozhi/ota/\""
+            ]
+        },
+        {
+            "name": "esp-vocat-s31-yuanzai-sc101-reference",
+            "idf_version": ">=6.1",
+            "sdkconfig_append": [
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"main/boards/espressif/esp-vocat-s31/partitions-custom-wake.csv\"",
+                "CONFIG_ENABLE_AUTOMATIC_UPDATES=n",
+                "CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP=n",
+                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y",
+                "CONFIG_ESP_CONSOLE_SECONDARY_NONE=y",
+                "CONFIG_LOG_COLORS=n",
+                "CONFIG_CAMERA_SC101IOT=y",
+                "CONFIG_CAMERA_SC101IOT_DVP_YUV422_640X480_15FPS=y",
+                "CONFIG_CAMERA_SC101IOT_DVP_DEFAULT_FMT_YUV422_640X480_15FPS=y",
+                "CONFIG_CAMERA_SC101IOT_POWER_ON_DELAY_US=20000",
+                "CONFIG_S31_CAMERA_ELECTRICAL_VERIFIED=n",
+                "CONFIG_CAMERA_SC101IOT_DVP_YUV422_1280X720_25FPS=y",
+                "CONFIG_S31_CAMERA_SC101_REFERENCE_BENCH=y",
+                "CONFIG_S31_UPLINK_NOISE_SUPPRESSION=n",
+                "CONFIG_OTA_URL=\"http://192.168.0.200:8004/xiaozhi/ota/\""
+            ]
+        },
+        {
+            "name": "esp-vocat-s31-yuanzai-uplink-ns",
+            "idf_version": ">=6.1",
+            "sdkconfig_append": [
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_USE_SERVER_AEC=n",
+                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"main/boards/espressif/esp-vocat-s31/partitions-custom-wake.csv\"",
+                "CONFIG_ENABLE_AUTOMATIC_UPDATES=n",
+                "CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP=n",
+                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y",
+                "CONFIG_ESP_CONSOLE_SECONDARY_NONE=y",
+                "CONFIG_LOG_COLORS=n",
+                "CONFIG_CAMERA_SC101IOT=y",
+                "CONFIG_CAMERA_SC101IOT_DVP_YUV422_640X480_15FPS=y",
+                "CONFIG_CAMERA_SC101IOT_DVP_DEFAULT_FMT_YUV422_640X480_15FPS=y",
+                "CONFIG_CAMERA_SC101IOT_POWER_ON_DELAY_US=20000",
+                "CONFIG_S31_CAMERA_ELECTRICAL_VERIFIED=n",
+                "CONFIG_S31_CAMERA_SC101_REFERENCE_BENCH=n",
+                "CONFIG_S31_UPLINK_NOISE_SUPPRESSION=y",
+                "CONFIG_OTA_URL=\"http://192.168.0.200:8004/xiaozhi/ota/\""
+            ]
+        }
+    ]
+}
