@@ -740,6 +740,8 @@ std::string WebsocketProtocol::GetHelloMessage() {
         cJSON_AddBoolToObject(features, "s31_wake_ready_v1", true);
         cJSON_AddBoolToObject(features, "s31_listening_wake_prompt_v1", true);
         cJSON_AddBoolToObject(features, "s31_listen_window_v1", true);
+        cJSON_AddBoolToObject(features, "s31_voice_standby_v1", true);
+        cJSON_AddBoolToObject(features, "s31_voice_standby_keep_v1", true);
         cJSON_AddBoolToObject(features, "s31_cold_greeting_end_v1", true);
         cJSON_AddBoolToObject(features, "s31_owner_pause_v1", true);
         cJSON_AddBoolToObject(features, "s31_wake_flow_v1", true);

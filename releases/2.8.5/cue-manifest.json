@@ -1,0 +1,47 @@
+{
+  "voice": "zh_female_vv_uranus_bigtts",
+  "rate": 16000,
+  "codec": "ima-adpcm",
+  "clips": [
+    {
+      "id": "line0",
+      "text": "好，我来说，咱们先从最容易懂的地方讲起。",
+      "samples": 48138,
+      "encodedBytes": 24069,
+      "durationMs": 3009,
+      "sha256": "b774fd088a9aab67d119deeb7da8658d13ccf19d6495cb741a11b3e8fa576870"
+    },
+    {
+      "id": "line1",
+      "text": "我给你讲讲，咱们先把最要紧的地方说清楚。",
+      "samples": 48054,
+      "encodedBytes": 24027,
+      "durationMs": 3003,
+      "sha256": "b9f97954c198a998b5415369d36b3dcfa9b84df6d94269198437c1e7b736c2f9"
+    },
+    {
+      "id": "line2",
+      "text": "咱们一起看看，先弄懂这里面最关键的一点。",
+      "samples": 47926,
+      "encodedBytes": 23963,
+      "durationMs": 2995,
+      "sha256": "6deeef4e40e053e1fc84bbada9f15a66b1eb7c3429ac5ffefbfb384b130ab44d"
+    },
+    {
+      "id": "line3",
+      "text": "嗯，我来解释，咱们先从最简单的地方说起。",
+      "samples": 47998,
+      "encodedBytes": 23999,
+      "durationMs": 3000,
+      "sha256": "ad866e0df601d7f546f5f8b7dbc9124e47c196959433cb273be48e83910fdda9"
+    },
+    {
+      "id": "line4",
+      "text": "那我说说这个，咱们先看一看这里面的关键。",
+      "samples": 47952,
+      "encodedBytes": 23976,
+      "durationMs": 2997,
+      "sha256": "a66b575458ac246027996d8d3ed683b1ea6c950a43bc9cd1eee1ee31306740b3"
+    }
+  ]
+}

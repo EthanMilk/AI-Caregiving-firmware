@@ -1,0 +1,41 @@
+{
+  "voice": "zh-CN-XiaoyiNeural",
+  "rate": 16000,
+  "clips": [
+    {
+      "id": "here",
+      "text": "我在这里，今天有什么想聊的吗？",
+      "samples": 47735,
+      "durationMs": 2983,
+      "sha256": "31f83ca16e7bbfb2e17f081ed5095c7c6a11b666f1c50574947d50b1f08da39c"
+    },
+    {
+      "id": "listening",
+      "text": "我在听",
+      "samples": 12407,
+      "durationMs": 775,
+      "sha256": "bf2e12e3d0b1b10a4a07ed0574f3c4939b11b8f881df94f66b4a1b02c8f7a3f4"
+    },
+    {
+      "id": "your_turn",
+      "text": "你说吧，我在听。",
+      "samples": 25687,
+      "durationMs": 1605,
+      "sha256": "84c9133821f564e96f0689f44de722255d13f53161557851f437cfa7d8edcb15"
+    },
+    {
+      "id": "lets_chat",
+      "text": "我来啦，有什么想和我聊的吗",
+      "samples": 44451,
+      "durationMs": 2778,
+      "sha256": "ff26d4202c11a9f02ad86a53bd9bfa630947d67c0b24360fe488c50e7fb63c82"
+    },
+    {
+      "id": "hello",
+      "text": "你好呀",
+      "samples": 9833,
+      "durationMs": 615,
+      "sha256": "08861937a7488a3a7651f03e07b0b333b4a0ba2c2925e34cf47e4d1740a2eab9"
+    }
+  ]
+}

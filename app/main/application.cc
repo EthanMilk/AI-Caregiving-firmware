@@ -6,6 +6,8 @@
 #include "protocols/device_auth.h"
 #include "s31_trial_transport.h"
 #include "s31_wake_identity.h"
+
+[[noreturn]] void S31EnterVoiceStandbyOff();
 #endif
 #include "application.h"
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
@@ -78,6 +80,16 @@ struct ListenIdleReceipt {
     uint32_t ticket = 0;
 };
 ListenIdleReceipt listen_idle_receipt;
+
+constexpr int64_t kVoiceStandbyTimeoutUs = 300 * 1000000LL;
+struct VoiceStandby {
+    int64_t stop_received_us = 0;
+    uint64_t fence = 0;
+    int64_t off_at_us = 0;
+    bool retain_channel = false;
+    bool resuming = false;
+};
+VoiceStandby voice_standby;
 
 void ConfirmListenIdle(Protocol* protocol, bool wake_ready) {
     auto& receipt = listen_idle_receipt;
@@ -565,6 +577,35 @@ void Application::Run() {
             HandleWakeWordDetectedEvent();
         }
 
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        if (voice_standby.stop_received_us) {
+            const auto now = esp_timer_get_time();
+            if (!audio_stop_fence_.Current(voice_standby.fence) ||
+                now - voice_standby.stop_received_us > 5000000) {
+                voice_standby = {};
+                ESP_LOGW(TAG, "S31_VOICE_STANDBY_CANCEL reason=stale_playback");
+            } else if (audio_service_.IsPlaybackIdle() && S31TxDrain::StopReady(voice_standby.stop_received_us)) {
+                const bool retain_channel = voice_standby.retain_channel;
+                voice_standby = {};
+                if (SetDeviceState(kDeviceStateIdle)) {
+                    voice_standby.off_at_us = now + kVoiceStandbyTimeoutUs;
+                    ESP_LOGW(TAG, "S31_VOICE_STANDBY_ARM timer_ms=300000 at_us=%lld keep=%d", now, int(retain_channel));
+                    if (!retain_channel && protocol_ && protocol_->IsAudioChannelOpened())
+                        protocol_->CloseAudioChannel(false);
+                }
+            }
+        }
+        constexpr auto wake_or_interaction = MAIN_EVENT_WAKE_WORD_DETECTED | MAIN_EVENT_START_LISTENING |
+                                             MAIN_EVENT_TOGGLE_CHAT;
+        if (voice_standby.off_at_us && esp_timer_get_time() >= voice_standby.off_at_us &&
+            GetDeviceState() == kDeviceStateIdle && audio_service_.IsPlaybackIdle() &&
+            !(xEventGroupGetBits(event_group_) & wake_or_interaction)) {
+            ESP_LOGW(TAG, "S31_VOICE_STANDBY_EXPIRED at_us=%lld", esp_timer_get_time());
+            audio_service_.Stop();
+            S31EnterVoiceStandbyOff();
+        }
+#endif
+
         if (bits & MAIN_EVENT_VAD_CHANGE) {
             if (GetDeviceState() == kDeviceStateSpeaking &&
                 listening_mode_ == kListeningModeRealtime && aec_mode_ == kAecOnDeviceSide &&
@@ -616,6 +657,9 @@ void Application::Run() {
                                        true);
             }
             if (clock_ticks_ % 30 == 0 && network_available_ &&
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                !voice_standby.off_at_us &&
+#endif
                 GetDeviceState() == kDeviceStateIdle)
                 PollStandbyReminder();
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
@@ -699,6 +743,13 @@ void Application::HandleNetworkConnectedEvent() {
 void Application::HandleNetworkDisconnectedEvent() {
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    if (state == kDeviceStateConnecting && voice_standby.resuming) {
+        if (protocol_) protocol_->CloseAudioChannel(false);
+        Board::GetInstance().GetDisplay()->UpdateStatusBar(true);
+        return;  // The local cue owns this wake until the last write.
+    }
+#endif
     if (state == kDeviceStateNotifying) {
         StopNotification();
     }
@@ -1050,7 +1101,9 @@ void Application::InitializeProtocol() {
                 return;
             }
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-            if (pending_profile_wake.token) return;  // The pending wake owns one reconnect.
+            if (pending_profile_wake.token || voice_standby.resuming) return;
+            if (voice_standby.stop_received_us && audio_stop_fence_.Current(voice_standby.fence))
+                return;  // Finish the already admitted local playback before entering standby.
 #endif
             receiving_tts_ = false;
             aborted_ = true;
@@ -1436,6 +1489,26 @@ void Application::InitializeProtocol() {
                     }
                     xEventGroupSetBits(event_group_, MAIN_EVENT_LEARNING_AUDIO_PROGRESS);
                 }
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                const auto* standby_session = cJSON_GetStringValue(cJSON_GetObjectItem(root, "session_id"));
+                if (!interrupted && !sentence_id.empty() && standby_session &&
+                    protocol_->session_id() == standby_session &&
+                    cJSON_IsTrue(cJSON_GetObjectItem(root, "s31_voice_standby"))) {
+                    const bool retain_channel = cJSON_IsTrue(cJSON_GetObjectItem(root, "s31_voice_standby_keep"));
+                    Schedule([this, control_generation, protocol_generation, retain_channel]() {
+                        if (protocol_generation_ != protocol_generation || aborted_ ||
+                            !audio_stop_fence_.Current(control_generation) ||
+                            GetDeviceState() != kDeviceStateSpeaking ||
+                            voice_standby.stop_received_us || voice_standby.off_at_us)
+                            return;
+                        voice_standby.stop_received_us = esp_timer_get_time();
+                        voice_standby.fence = control_generation;
+                        voice_standby.retain_channel = retain_channel;
+                        ESP_LOGW(TAG, "S31_VOICE_STANDBY_WAIT_PLAYBACK");
+                    });
+                    return;
+                }
+#endif
                 Schedule([this, control_generation]() {
                     if (!audio_stop_fence_.Current(control_generation))
                         return;
@@ -1871,6 +1944,13 @@ void Application::HandleWakeWordDetectedEvent() {
         return;
     }
     if (configured_wake) {
+        if (voice_standby.stop_received_us || voice_standby.off_at_us) {
+            const bool resuming = voice_standby.off_at_us && state == kDeviceStateIdle &&
+                protocol_ && network_available_;
+            voice_standby = {};
+            voice_standby.resuming = resuming;
+            ESP_LOGW(TAG, "S31_VOICE_STANDBY_CANCEL reason=wake");
+        }
         S31WakeInput::Get().Dispatched();
         S31WakeInput::Get().Log("matched");
         Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
@@ -2065,7 +2145,11 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word, bool prof
     if (GetDeviceState() != kDeviceStateConnecting) {
         return;
     }
-    if (!network_available_) {
+    if (!network_available_
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        && !(profile_wake && voice_standby.resuming)
+#endif
+    ) {
         SetDeviceState(kDeviceStateIdle);
         return;
     }
@@ -2117,6 +2201,7 @@ void Application::AdvanceProfileWake() {
     const auto token = wake.token;
     const auto cancel = [&](const char* reason) {
         wake = {};
+        voice_standby.resuming = false;
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
         S31GreetingHandoff::binding_wake.store(false);
 #endif
@@ -2132,21 +2217,31 @@ void Application::AdvanceProfileWake() {
         return protocol_ && network_available_ && GetDeviceState() == kDeviceStateConnecting &&
             active_wake_identity.revision == wake.revision && audio_service_.CanRetryProfileWake(token);
     };
+    if (voice_standby.resuming && !network_available_ && audio_service_.WakeGreetingInProgress())
+        return;
     if (!current()) {
         cancel("no_current_capture");
         return;
     }
     const auto send = [&] {
         bool transport_lost = false;
-        if (!protocol_->IsAudioChannelOpened() && !protocol_->OpenPendingWakeChannel(transport_lost))
-            return transport_lost ? Admission::Disconnected : Admission::Failed;
+        const bool reuse_channel = protocol_->IsAudioChannelOpened();
+        if (!reuse_channel) {
+            if (voice_standby.resuming && audio_service_.WakeGreetingInProgress())
+                return Admission::Pending;
+            if (!protocol_->OpenPendingWakeChannel(transport_lost))
+                return transport_lost ? Admission::Disconnected : Admission::Failed;
+        }
         if (!current()) return Admission::Failed;
+        if (voice_standby.resuming)
+            ESP_LOGW(TAG, "S31_VOICE_STANDBY_RESUME reused=%d", int(reuse_channel));
         wake.sent = true;
         return protocol_->SendProfileWakeRequest(wake.name, wake.revision, token);
     };
     auto admission = wake.sent ? protocol_->PollProfileWakeRequest(token) : send();
     if (admission == Admission::Disconnected && !wake.retried && current()) {
         wake.retried = true;
+        wake.sent = false;
         // This branch cannot run after listen.start or after publishing mic frames.
         protocol_->CloseAudioChannel(false);
         ESP_LOGW(TAG, "S31_WAKE_RECONNECT_BEFORE_AUDIO ticket=%lu", static_cast<unsigned long>(token));
@@ -2159,6 +2254,7 @@ void Application::AdvanceProfileWake() {
     }
     protocol_->CancelProfileWakeRequest();
     wake = {};
+    voice_standby.resuming = false;
     profile_wake_reply_ticket = token;
     profile_wake_reply_session = protocol_->session_id();
     ESP_LOGW(TAG, "S31_WAKE_READY ticket=%lu", static_cast<unsigned long>(token));
@@ -2177,7 +2273,14 @@ void Application::HandleStateChangedEvent() {
     }
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
     S31WakeInput::Get().SetStandby(new_state == kDeviceStateIdle);
-    if (new_state == kDeviceStateIdle) S31GreetingHandoff::binding_wake.store(false);
+    if (voice_standby.off_at_us && new_state != kDeviceStateIdle) {
+        voice_standby = {};
+        ESP_LOGW(TAG, "S31_VOICE_STANDBY_CANCEL reason=state_change");
+    }
+    if (new_state == kDeviceStateIdle) {
+        voice_standby.resuming = false;
+        S31GreetingHandoff::binding_wake.store(false);
+    }
 #endif
     clock_ticks_ = 0;
     // Any state change invalidates a pending deferred listening start;

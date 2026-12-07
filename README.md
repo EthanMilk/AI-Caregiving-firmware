@@ -1,6 +1,6 @@
 # AI Caregiving 固件
 
-这是 AI Caregiving 的 **ESP-VoCat S31（ESP32-S31）** 固件源码。当前正式源码为 **2.8.3**，配套 [R102 语音服务](https://github.com/EthanMilk/AI-Caregiving)。
+这是 AI Caregiving 的 **ESP-VoCat S31（ESP32-S31）** 固件源码。当前正式源码为 **2.8.5**，配套 [R104 语音服务](https://github.com/EthanMilk/AI-Caregiving)。
 
 ## 实机屏幕截图
 
@@ -14,8 +14,9 @@
 - 提问结束后从另外五句里随机播一句约 3 秒的接话。接话以 IMA ADPCM 保存在板端。
 - 正文音频就绪时接管播放。板端分别回报接话起止、正文首帧和衔接间隔。
 - 问答和输入、输出云审由配套语音服务处理。
+- 说「待机」后播报「我先待机，想聊的时候请随时叫我」，播完开始计时。五分钟内叫「小影」可恢复对话，倒计时结束后设备自动进入深度睡眠。
 
-[迎接语清单](releases/2.8.3/wake-manifest.json) · [接话清单](releases/2.8.3/cue-manifest.json)
+[迎接语清单](releases/2.8.5/wake-manifest.json) · [接话清单](releases/2.8.5/cue-manifest.json)
 
 ## 源码与构建
 

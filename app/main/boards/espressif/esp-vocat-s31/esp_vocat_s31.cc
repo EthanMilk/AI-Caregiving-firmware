@@ -27,8 +27,10 @@
 #include <esp_attr.h>
 #include <esp_log.h>
 #include <esp_private/esp_gpio_reserve.h>
+#include <esp_sleep.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -606,6 +608,10 @@ class EspVocatS31 : public WifiBoard {
     std::atomic<bool> tone_running_{false};
 
     void InitializeAudioPower() {
+        // A reset after software shutdown may retain the held rail levels.
+        gpio_hold_dis(static_cast<gpio_num_t>(S31_LCD_POWER));
+        gpio_hold_dis(static_cast<gpio_num_t>(S31_CODEC_POWER));
+        gpio_hold_dis(CAMERA_POWER_GPIO);
         // Camera power is OFF at boot; only the checked one-shot capture owns it.
         ESP_ERROR_CHECK(gpio_set_level(CAMERA_POWER_GPIO, CAMERA_POWER_OFF_LEVEL));
         const gpio_config_t camera = {
@@ -1283,5 +1289,32 @@ public:
         WifiBoard::SetPowerSaveLevel(level);
     }
 };
+
+[[noreturn]] void S31EnterVoiceStandbyOff() {
+    auto& board = Board::GetInstance();
+    if (auto* camera = board.GetCamera())
+        camera->StopPreview();
+    board.GetDisplay()->SetPowerSaveMode(true);
+    // Let an input read already in flight leave the wrapper before disabling
+    // its rails. Application has already stopped the audio service.
+    vTaskDelay(pdMS_TO_TICKS(40));
+    auto* codec = board.GetAudioCodec();
+    codec->EnableOutput(false);
+    codec->EnableInput(false);
+    esp_wifi_stop();
+
+    const auto lcd = static_cast<gpio_num_t>(S31_LCD_POWER);
+    const auto audio = static_cast<gpio_num_t>(S31_CODEC_POWER);
+    gpio_set_level(lcd, !S31_LCD_POWER_ON);
+    gpio_set_level(audio, !S31_CODEC_POWER_ON);
+    gpio_set_level(CAMERA_POWER_GPIO, CAMERA_POWER_OFF_LEVEL);
+    const auto lcd_hold = gpio_hold_en(lcd);
+    const auto audio_hold = gpio_hold_en(audio);
+    const auto camera_hold = gpio_hold_en(CAMERA_POWER_GPIO);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    ESP_LOGW(kTag, "S31_VOICE_STANDBY_DEEP_SLEEP hold_lcd=%d hold_audio=%d hold_camera=%d",
+             int(lcd_hold), int(audio_hold), int(camera_hold));
+    esp_deep_sleep_start();
+}
 
 DECLARE_BOARD(EspVocatS31);
