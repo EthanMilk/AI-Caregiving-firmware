@@ -9,6 +9,12 @@
 #endif
 #include "application.h"
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+#include "audio/s31_playback_flow.h"
+#include "audio/s31_wake_evidence.h"
+#include "audio/s31_wake_input.h"
+#include "audio/s31_greeting_handoff.h"
+#endif
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
 #include "s31_companion_plan.h"
 #endif
 #include <cmath>
@@ -64,6 +70,42 @@ struct PendingListeningWake {
 PendingListeningWake pending_listening_wake;
 uint32_t listening_wake_sequence = 0;
 std::atomic<bool> listening_wake_active{false};
+std::string deferred_listening_wake_session;
+
+struct ListenIdleReceipt {
+    std::string session;
+    std::string kind;
+    uint32_t ticket = 0;
+};
+ListenIdleReceipt listen_idle_receipt;
+
+void ConfirmListenIdle(Protocol* protocol, bool wake_ready) {
+    auto& receipt = listen_idle_receipt;
+    if (!receipt.ticket) return;
+    if (!protocol || !protocol->IsAudioChannelOpened() || protocol->session_id() != receipt.session ||
+        !protocol->MatchesListeningWindow(receipt.kind, receipt.ticket)) {
+        receipt = {};
+        return;
+    }
+    if (wake_ready && S31WakeInput::Get().Ready() &&
+        protocol->SendListeningWindowAck(receipt.kind, receipt.ticket, "idle")) {
+        S31WakeInput::Get().Log("listen_idle_ready");
+        ESP_LOGI(TAG, "S31_LISTEN_WINDOW ticket=%lu result=idle wake_ready=1",
+                 static_cast<unsigned long>(receipt.ticket));
+        receipt = {};
+    }
+}
+
+struct RepeatNotice {
+    std::string session;
+    std::string kind;
+    uint32_t ticket = 0;
+    bool queued = false;
+};
+RepeatNotice repeat_notice;
+constexpr char kRepeatAudio[] =
+#include "audio/s31_repeat_notice.inc"
+;
 
 std::string ProfileField(const cJSON* root, const char* field) {
     const auto* item = cJSON_GetObjectItemCaseSensitive(root, field);
@@ -214,9 +256,8 @@ void Application::Initialize() {
                                                uint32_t generation, int64_t elapsed_ms) {
         Schedule([this, session = std::move(session), sentence = std::move(sentence), generation, elapsed_ms]() {
             if (protocol_ && protocol_->session_id() == session) {
+                protocol_->SendFirstAudioWritten(sentence, generation, elapsed_ms);
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-                if (GetDeviceState() == kDeviceStateSpeaking)
-                    static_cast<S31LearningDisplay*>(Board::GetInstance().GetDisplay())->VoiceFirstAudio(sentence);
                 if (profile_wake_reply_ticket && profile_wake_reply_session == session && elapsed_ms >= 0) {
                     ESP_LOGW(TAG, "S31_WAKE_REPLY_FIRST ticket=%lu sentence=%s elapsed_ms=%lld",
                              static_cast<unsigned long>(profile_wake_reply_ticket), sentence.c_str(), elapsed_ms);
@@ -224,7 +265,6 @@ void Application::Initialize() {
                     profile_wake_reply_session.clear();
                 }
 #endif
-                protocol_->SendFirstAudioWritten(sentence, generation, elapsed_ms);
             }
         });
     };
@@ -420,20 +460,71 @@ void Application::Run() {
         bool handled_wake = false;
         bool hold_prompt_packets = false;
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-        if ((bits & MAIN_EVENT_WAKE_WORD_DETECTED) && GetDeviceState() == kDeviceStateListening) {
+        // Retire a completed prompt before an independently detected wake can
+        // encounter its ticket. The send queue still runs after local wake.
+        AdvanceListeningWakeGreeting();
+        const auto wake_state = GetDeviceState();
+        if ((bits & MAIN_EVENT_WAKE_WORD_DETECTED) &&
+            (wake_state == kDeviceStateListening || wake_state == kDeviceStateSpeaking)) {
             HandleWakeWordDetectedEvent();
             handled_wake = true;
         }
         AdvanceProfileWake();
         AdvanceListeningWakeGreeting();
+        if (!deferred_listening_wake_session.empty()) {
+            if (!protocol_ || protocol_->session_id() != deferred_listening_wake_session) {
+                deferred_listening_wake_session.clear();
+            } else if (!pending_listening_wake.ticket && GetDeviceState() == kDeviceStateListening &&
+                       !audio_service_.WakeGreetingInProgress()) {
+                deferred_listening_wake_session.clear();
+                BeginListeningWakeGreeting();
+            }
+        }
         if (protocol_ && !protocol_->SendOwnerPauseEvents())
             protocol_->CloseAudioChannel(false);
+        if (protocol_ && (bits & (MAIN_EVENT_SEND_AUDIO | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_CLOCK_TICK)) &&
+            protocol_->IsAudioChannelOpened()) {
+            auto& flow = S31PlaybackFlow::Get();
+            const auto now = uint32_t(esp_timer_get_time() / 1000);
+            if (flow.Due(now)) {
+                auto* report = flow.Take(protocol_->session_id(), now, audio_service_.IsPlaybackIdle());
+                if (report) {
+                    S31WakeEvidence::Get().Append(report);
+                    cJSON_AddNumberToObject(report, "board_send_ms", uint32_t(esp_timer_get_time() / 1000));
+                    char* text = cJSON_PrintUnformatted(report);
+                    cJSON_Delete(report);
+                    if (text) {
+                        protocol_->SendPlaybackFlowStatus(text);
+                        cJSON_free(text);
+                    }
+                }
+            }
+        }
         hold_prompt_packets = listening_wake_active.load() &&
                               (!protocol_ || !protocol_->SupportsOwnerPause());
 #endif
         if (pending_capture && (!protocol_ || !protocol_->IsAudioChannelOpened() ||
                                 protocol_->session_id() != pending_session))
             pending_capture.reset();
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        if (protocol_ && protocol_->UsesShortFrames() && protocol_->IsAudioChannelOpened()) {
+            uint32_t ticket, sample;
+            int clip;
+            if (audio_service_.TakeColdGreetingEnd(ticket, sample, clip)) {
+                const bool sent = protocol_->SendColdGreetingEnd(ticket, sample, clip);
+                ESP_LOGI(TAG, "S31_COLD_GREETING_END ticket=%lu sample=%lu clip=%d sent=%d",
+                         static_cast<unsigned long>(ticket), static_cast<unsigned long>(sample), clip, int(sent));
+            }
+        }
+#endif
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        uint32_t cue_sample;
+        int cue_clip, cue_first, cue_end, answer_first, cue_gap;
+        if (audio_service_.TakeQuestionCueDma(cue_sample, cue_clip, cue_first, cue_end, answer_first, cue_gap)) {
+            ESP_LOGW(TAG, "S31_CUE_DMA_HANDOFF sample=%lu clip=%d cue_first_ms=%d cue_end_ms=%d answer_first_ms=%d gap_ms=%d",
+                     static_cast<unsigned long>(cue_sample), cue_clip, cue_first, cue_end, answer_first, cue_gap);
+        }
+#endif
         // Send the prompt's end boundary before releasing any queued capture.
         if (!hold_prompt_packets && protocol_ && protocol_->UsesShortFrames() && protocol_->IsAudioChannelOpened()) {
             if ((bits & MAIN_EVENT_SEND_AUDIO) || (pending_capture && (bits & MAIN_EVENT_CLOCK_TICK))) {
@@ -529,6 +620,21 @@ void Application::Run() {
                 PollStandbyReminder();
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
             const auto state = GetDeviceState();
+            const bool live_wake = (state == kDeviceStateListening || state == kDeviceStateSpeaking) &&
+                protocol_ && protocol_->SupportsOwnerPause() && listening_mode_ == kListeningModeRealtime;
+            if (state == kDeviceStateIdle || live_wake) {
+                auto& input = S31WakeInput::Get();
+                if (input.NeedsRearm() && !(bits & MAIN_EVENT_WAKE_WORD_DETECTED) &&
+                    active_wake_identity.Valid()) {
+                    input.Log(state == kDeviceStateIdle ? "idle_rearm" : "live_rearm");
+                    audio_service_.EnableWakeWordDetection(false);
+                    audio_service_.EnableWakeWordDetection(true);
+                }
+            }
+            if (state == kDeviceStateIdle) {
+                ConfirmListenIdle(protocol_.get(), audio_service_.IsWakeWordRunning());
+                if (clock_ticks_ % 30 == 0) S31WakeInput::Get().Log("standby");
+            }
             if (network_available_ && (state == kDeviceStateIdle || state == kDeviceStateActivating)) {
                 if (auto setup = S31TrialTransport::TakeSetup()) {
                     if (state == kDeviceStateActivating)
@@ -904,10 +1010,19 @@ void Application::InitializeProtocol() {
             }
             packet->remote_tts = true;
             const uint32_t playback_id = packet->playback_id;
-            if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), false,
-                                                        playback_generation) &&
-                playback_id != 0) {
-                MarkReadingAudioFailed(playback_id);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            const unsigned duration = packet->frame_duration;
+            auto& flow = S31PlaybackFlow::Get();
+            if (!flow.Receive(playback_generation, duration, uint32_t(esp_timer_get_time() / 1000),
+                              packet->capture_sequence))
+                return;
+            const uint32_t frame = packet->capture_sequence;
+#endif
+            if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), false, playback_generation)) {
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                flow.Drop(playback_generation, frame, duration);
+#endif
+                if (playback_id != 0) MarkReadingAudioFailed(playback_id);
             }
         }
     });
@@ -1060,19 +1175,32 @@ void Application::InitializeProtocol() {
             const char* name = cJSON_GetStringValue(cJSON_GetObjectItem(root, "name"));
             const char* revision = cJSON_GetStringValue(cJSON_GetObjectItem(root, "wake_revision"));
             const double sample = cJSON_GetNumberValue(cJSON_GetObjectItem(root, "capture_sample"));
+            const auto* matched_field = cJSON_GetObjectItem(root, "matched_sample");
+            const double matched = matched_field ? cJSON_GetNumberValue(matched_field) : sample;
             const auto* parent_field = cJSON_GetObjectItem(root, "parent_ticket");
             const double parent = parent_field ? cJSON_GetNumberValue(parent_field) : 0;
             if (!std::isfinite(parent) || parent < 0 || parent > UINT32_MAX || parent != uint32_t(parent)) return;
             if (!session || !sentence || !name || !revision || strnlen(session, 129) > 128 ||
-                (parent ? *sentence != 0 : strnlen(sentence, 33) != 32) || strnlen(revision, 33) != 32 || strnlen(name, 25) > 24 ||
+                (parent ? *sentence != 0 : *sentence ? strnlen(sentence, 33) != 32 : !matched_field) ||
+                strnlen(revision, 33) != 32 || strnlen(name, 25) > 24 ||
+                !std::isfinite(matched) || matched < 0 || matched > UINT32_MAX || matched != uint32_t(matched) ||
                 !std::isfinite(sample) || sample < 0 || sample > UINT32_MAX || sample != uint32_t(sample)) return;
             Schedule([this, protocol_generation, session = std::string(session), sentence = std::string(sentence),
-                      name = std::string(name), revision = std::string(revision), sample = uint32_t(sample), parent = uint32_t(parent)]() {
+                      name = std::string(name), revision = std::string(revision), sample = uint32_t(sample),
+                      matched = uint32_t(matched), parent = uint32_t(parent)]() {
                 if (protocol_generation_ != protocol_generation || !protocol_ || !protocol_->SupportsWakeFlow() ||
                     protocol_->session_id() != session || !active_wake_identity.Valid() ||
                     name != active_wake_identity.name || revision != active_wake_identity.revision) return;
-                if (audio_service_.HandleStreamWake(session, sentence, sample, parent))
+                const bool listening = sentence.empty() && !parent;
+                if (listening && (GetDeviceState() != kDeviceStateListening || pending_listening_wake.ticket ||
+                                  audio_service_.WakeGreetingInProgress())) return;
+                if (audio_service_.HandleStreamWake(session, sentence, sample, parent, matched)) {
                     Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+                    if (listening) {
+                        S31WakeInput::Get().Log("peer_listening_wake");
+                        BeginListeningWakeGreeting();
+                    }
+                }
             });
         } else if (strcmp(type->valuestring, "s31_speech_end") == 0) {
             const auto* scope = cJSON_GetStringValue(cJSON_GetObjectItem(root, "session_id"));
@@ -1087,15 +1215,18 @@ void Application::InitializeProtocol() {
             const auto target = cJSON_GetNumberValue(target_item);
             const auto* revision_item = cJSON_GetObjectItemCaseSensitive(root, "cue_revision");
             const auto revision = cJSON_GetNumberValue(revision_item);
+            const auto fit_item = cJSON_GetObjectItemCaseSensitive(root, "fit_audio_ms");
+            const auto fit = cJSON_GetNumberValue(fit_item);
             std::string sentence;
             if (scope && protocol_->session_id() == scope && protocol_->UsesShortFrames() &&
                 AudioControlId(root, "sentence_id", sentence, true) &&
                 (!target_item || (target >= 1700 && target <= 7600 && uint32_t(target) == target)) &&
                 (!revision_item || (target_item && revision >= 1 && revision <= 65535 && uint32_t(revision) == revision)) &&
+                (!fit_item || (fit >= 0 && fit <= 6000 && uint32_t(fit) == fit)) &&
                 origin >= 0 && origin <= UINT32_MAX && uint32_t(origin) == origin &&
                 GetDeviceState() == kDeviceStateListening && !receiving_tts_ &&
                 audio_service_.PlayQuestionCue(static_cast<uint32_t>(origin), sentence, target_item ? uint32_t(target) : 0,
-                                               revision_item ? uint32_t(revision) : 0)) {
+                                               revision_item ? uint32_t(revision) : 0, fit_item ? uint32_t(fit) : 0)) {
                 Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
                 xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
             }
@@ -1123,7 +1254,18 @@ void Application::InitializeProtocol() {
                 return;
             if (strcmp(state->valuestring, "start") == 0) {
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-                if (listening_wake_active.load())
+                const bool handoff_peer = S31GreetingHandoff::peer.load() && protocol_->SupportsWakeFlow();
+                const auto* wake_ticket = cJSON_GetObjectItemCaseSensitive(root, "wake_ticket");
+                const auto wake_kind = ProfileField(root, "wake_kind");
+                const bool scoped = handoff_peer && wake_ticket && !wake_kind.empty();
+                if (handoff_peer && S31GreetingHandoff::binding_wake.load())
+                    return;
+                if (scoped && (!cJSON_IsNumber(wake_ticket) || wake_ticket->valuedouble < 1 ||
+                    wake_ticket->valuedouble > UINT32_MAX ||
+                    uint32_t(wake_ticket->valuedouble) != wake_ticket->valuedouble ||
+                    !protocol_->MatchesListeningWindow(wake_kind, uint32_t(wake_ticket->valuedouble))))
+                    return;
+                if (listening_wake_active.load() && !scoped)
                     return;
 #endif
                 uint64_t control_generation = 0;
@@ -1135,9 +1277,21 @@ void Application::InitializeProtocol() {
                 // Resetting later in the UI state event discards prebuffered
                 // packets that have already arrived on the wire.
                 audio_service_.ResetDecoder(sentence_id);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                S31GreetingHandoff::admitted_start.store(scoped);
+#endif
                 audio_service_.BeginRemoteSpeech(protocol_->session_id(), sentence_id);
+                const auto playback_generation = audio_service_.GetPlaybackStatus().generation;
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                auto& flow = S31PlaybackFlow::Get();
+                if (cJSON_IsTrue(cJSON_GetObjectItem(root, "s31_playback_flow")) &&
+                        !sentence_id.empty() && protocol_->SupportsWakeFlow()) {
+                    flow.Begin(protocol_->session_id(), sentence_id, playback_generation,
+                               cJSON_IsTrue(cJSON_GetObjectItem(root, "s31_playback_flow_v2")));
+                }
+#endif
                 ESP_LOGI(TAG, "PLAYBACK_START sentence=%s generation=%lu at_us=%lld", sentence_id.c_str(),
-                         static_cast<unsigned long>(audio_service_.GetPlaybackStatus().generation),
+                         static_cast<unsigned long>(playback_generation),
                          static_cast<long long>(esp_timer_get_time()));
                 receiving_tts_ = true;
                 {
@@ -1185,6 +1339,9 @@ void Application::InitializeProtocol() {
                     }
                     receiving_tts_ = false;
                     aborted_ = true;
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                    S31PlaybackFlow::Get().End(sentence_id);
+#endif
                     if (!stopped.duplicate)
                         audio_service_.ResetDecoder();
                     const bool resume_listening = resume == nullptr || cJSON_IsTrue(resume);
@@ -1247,6 +1404,7 @@ void Application::InitializeProtocol() {
                     return;
                 receiving_tts_ = false;
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                S31PlaybackFlow::Get().End(sentence_id);
                 if (!interrupted) audio_service_.FinishRemoteSpeech(sentence_id);
 #endif
                 uint32_t playback_id, position_ms;
@@ -1355,6 +1513,63 @@ void Application::InitializeProtocol() {
                 }
             }
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        } else if (strcmp(type->valuestring, "s31_listen_window") == 0) {
+            std::string session;
+            const auto* ticket = cJSON_GetObjectItemCaseSensitive(root, "ticket");
+            const auto kind = ProfileField(root, "wake_kind");
+            const auto state = ProfileField(root, "state");
+            if (!AudioSessionId(root, protocol_->session_id(), session) ||
+                (kind != "idle" && kind != "listening" && kind != "interrupt") ||
+                (state != "idle" && state != "repeat" && state != "repeat_audio") ||
+                !cJSON_IsNumber(ticket) || ticket->valuedouble < 1 || ticket->valuedouble > 4294967295.0 ||
+                ticket->valuedouble != static_cast<uint32_t>(ticket->valuedouble))
+                return;
+            Schedule([this, display, protocol_generation, session = std::move(session), kind, state,
+                      wake = static_cast<uint32_t>(ticket->valuedouble)] {
+                if (protocol_generation_ != protocol_generation || !protocol_ ||
+                    !protocol_->IsAudioChannelOpened() || protocol_->session_id() != session)
+                    return;
+                const auto ack = [this, &kind, wake](const char* result) {
+                    protocol_->SendListeningWindowAck(kind, wake, result);
+                    ESP_LOGI(TAG, "S31_LISTEN_WINDOW ticket=%lu result=%s", static_cast<unsigned long>(wake), result);
+                };
+                if (!protocol_->MatchesListeningWindow(kind, wake)) {
+                    ack("stale");
+                    return;
+                }
+                const auto current = GetDeviceState();
+                if (state == "idle") {
+                    if (receiving_tts_ || current == kDeviceStateSpeaking)
+                        return;
+                    if (current == kDeviceStateListening) {
+                        listen_idle_receipt = {session, kind, wake};
+                        SetDeviceState(kDeviceStateIdle);
+                    } else if (current == kDeviceStateIdle) {
+                        listen_idle_receipt = {session, kind, wake};
+                        if (!(xEventGroupGetBits(event_group_) & MAIN_EVENT_STATE_CHANGED)) {
+                            if (audio_service_.IsWakeWordRunning())
+                                ConfirmListenIdle(protocol_.get(), true);
+                            else
+                                xEventGroupSetBits(event_group_, MAIN_EVENT_STATE_CHANGED);
+                        }
+                    }
+                    return;
+                }
+                if (current != kDeviceStateListening || receiving_tts_)
+                    return;
+                const bool same_notice = repeat_notice.ticket == wake && repeat_notice.kind == kind &&
+                                         repeat_notice.session == session;
+                if (state == "repeat" && !same_notice) {
+                    repeat_notice = {session, kind, wake, false};
+                    if (static_cast<S31LearningDisplay*>(display)->VoiceRetryNotice())
+                        ack("repeat_shown");
+                } else if (state == "repeat_audio" && same_notice && !repeat_notice.queued &&
+                           !audio_service_.IsVoiceDetected() && audio_service_.IsPlaybackIdle()) {
+                    repeat_notice.queued = true;
+                    audio_service_.PlaySound(std::string_view(kRepeatAudio, sizeof(kRepeatAudio) - 1));
+                    ack("repeat_queued");
+                }
+            });
         } else if (strcmp(type->valuestring, "dialogue_ui") == 0) {
             std::string session;
             const auto* turn = cJSON_GetObjectItem(root, "turn");
@@ -1645,24 +1860,73 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
-    if (!protocol_) {
-        return;
-    }
-    if (!standby_reminder_id_.empty() && GetDeviceState() != kDeviceStateConnecting) {
-        AbortSpeaking(kAbortReasonWakeWordDetected);
-        EndStandbyReminder(false, false);
-    }
-
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
     bool profile_wake = false;
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-    if (active_wake_identity.Valid() && wake_word == active_wake_identity.name)
+    const bool configured_wake = active_wake_identity.Valid() && wake_word == active_wake_identity.name;
+    if (configured_wake && (!audio_service_.AcceptLocalWake() || audio_service_.SuppressPeerWakeDuplicate())) {
+        S31WakeInput::Get().Log("duplicate");
+        audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
+    if (configured_wake) {
+        S31WakeInput::Get().Dispatched();
+        S31WakeInput::Get().Log("matched");
         Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-    if (active_wake_identity.Valid() && wake_word == active_wake_identity.name && !protocol_->SupportsOwnerPause())
+    }
+    if (configured_wake && (!protocol_ || !network_available_ ||
+        state == kDeviceStateActivating || state == kDeviceStateWifiConfiguring)) {
+        if (!audio_service_.IsOpeningWakeRepeat()) {
+            if (state == kDeviceStateNotifying) {
+                StopNotification();
+            } else if (state == kDeviceStateSpeaking) {
+                receiving_tts_ = false;
+                aborted_ = true;
+                audio_stop_fence_.Cancel();
+                audio_service_.ResetDecoder();
+                SetDeviceState(kDeviceStateIdle);
+            }
+            audio_service_.ArmWakeGreeting();
+            audio_service_.PlayPendingWakeGreeting();
+        }
+        audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
+#endif
+    if (!protocol_) return;
+    if (!standby_reminder_id_.empty() && state != kDeviceStateConnecting) {
+        AbortSpeaking(kAbortReasonWakeWordDetected);
+        EndStandbyReminder(false, false);
+        state = GetDeviceState();
+    }
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    if (configured_wake && state == kDeviceStateConnecting) {
+        if (audio_service_.IsOpeningWakeRepeat()) {
+            audio_service_.EnableWakeWordDetection(true);
+            return;
+        }
+        protocol_->CancelProfileWakeRequest();
+        S31GreetingHandoff::binding_wake.store(true);
+        audio_service_.ArmWakeGreeting();
+        const uint32_t token = audio_service_.BeginColdWake();
+        pending_profile_wake = {token, false, false, wake_word, active_wake_identity.revision};
+        audio_service_.EnableVoiceProcessing(true, true);
+        audio_service_.PlayPendingWakeGreeting();
+        audio_service_.EnableWakeWordDetection(true);
+        AdvanceProfileWake();
+        return;
+    }
+    if (configured_wake && (state == kDeviceStateListening || state == kDeviceStateSpeaking) &&
+        !protocol_->IsAudioChannelOpened()) {
+        audio_service_.ResetDecoder();
+        SetDeviceState(kDeviceStateIdle);
+        BeginWakeWordInvoke(wake_word, true);
+        return;
+    }
+    if (configured_wake && !protocol_->SupportsOwnerPause())
         audio_service_.CancelQuestionCue();
-    if (state == kDeviceStateIdle && !active_wake_identity.name.empty() &&
-        wake_word == active_wake_identity.name) {
+    if (configured_wake && (state == kDeviceStateIdle || state == kDeviceStateNotifying)) {
         profile_wake = true;
         ESP_LOGW(TAG, "S31_WAKE_PROFILE_DETECTED revision=%s", active_wake_identity.revision.c_str());
     }
@@ -1676,25 +1940,32 @@ void Application::HandleWakeWordDetectedEvent() {
             ESP_LOGW(TAG, "S31_FLOW_WAKE state=%d playback=%d", int(state), int(handled));
         }
         if (configured && !handled && speaking && protocol_->SupportsWakeFlow() &&
-            !receiving_tts_ && listening_mode_ == kListeningModeRealtime &&
-            protocol_->IsAudioChannelOpened()) {
-            // The normal stop can arrive just before its scheduled UI transition.
-            SetDeviceState(kDeviceStateListening);
+            listening_mode_ == kListeningModeRealtime && protocol_->IsAudioChannelOpened()) {
+            // A TTS start/stop can race its UI transition. Establish the
+            // local prompt and fence that turn even with no active PCM.
             BeginListeningWakeGreeting();
             return;
         }
-        if (!configured || handled || (protocol_->SupportsWakeFlow() && speaking)) {
+        if (!configured || handled) {
             audio_service_.EnableWakeWordDetection(true);
             return;
         }
     }
     if (state == kDeviceStateListening && protocol_->SupportsListeningWakePrompt() &&
         listening_mode_ == kListeningModeRealtime && active_wake_identity.Valid()) {
-        if (wake_word == active_wake_identity.name &&
-            (protocol_->SupportsWakeFlow() || audio_service_.OwnerWakeReady()))
+        if (configured_wake && (protocol_->SupportsWakeFlow() || audio_service_.OwnerWakeReady())) {
             BeginListeningWakeGreeting();
-        else
+            return;
+        }
+        if (!configured_wake) {
             ConfigureWakeWordForListening();
+            return;
+        }
+    }
+    if (configured_wake && (state == kDeviceStateSpeaking || state == kDeviceStateListening)) {
+        AbortSpeaking(kAbortReasonWakeWordDetected);
+        SetDeviceState(kDeviceStateIdle);
+        BeginWakeWordInvoke(wake_word, true);
         return;
     }
 #endif
@@ -1704,7 +1975,7 @@ void Application::HandleWakeWordDetectedEvent() {
         BeginWakeWordInvoke(wake_word, profile_wake);
     } else if (state == kDeviceStateNotifying) {
         StopNotification();
-        BeginWakeWordInvoke(wake_word);
+        BeginWakeWordInvoke(wake_word, profile_wake);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
         // Clear send queue to avoid sending residues to server
@@ -1733,7 +2004,13 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word, bool profile
     if (!network_available_) {
         auto display = Board::GetInstance().GetDisplay();
         display->ShowNotification(Lang::Strings::SERVER_NOT_CONNECTED, 3000);
-        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        if (profile_wake) {
+            audio_service_.ArmWakeGreeting();
+            audio_service_.PlayPendingWakeGreeting();
+        } else
+#endif
+            audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
         audio_service_.EnableWakeWordDetection(true);
         return;
     }
@@ -1753,7 +2030,10 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word, bool profile
     }
 
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-    if (profile_wake) audio_service_.ArmWakeGreeting();
+    if (profile_wake) {
+        S31GreetingHandoff::binding_wake.store(true);
+        audio_service_.ArmWakeGreeting();
+    }
 #endif
     if (profile_wake || !protocol_->IsAudioChannelOpened()) {
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
@@ -1761,7 +2041,10 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word, bool profile
         // No encoder or transport queue sees these samples before listen.start.
         const uint32_t token = audio_service_.BeginColdWake();
         audio_service_.EnableVoiceProcessing(true, true);
-        if (profile_wake) audio_service_.PlayPendingWakeGreeting();
+        if (profile_wake) {
+            audio_service_.PlayPendingWakeGreeting();
+            audio_service_.EnableWakeWordDetection(true);
+        }
         Schedule([this, wake_word, token, profile_wake]() {
             if (audio_service_.PendingColdWake() == token)
                 ContinueWakeWordInvoke(wake_word, profile_wake);
@@ -1834,6 +2117,9 @@ void Application::AdvanceProfileWake() {
     const auto token = wake.token;
     const auto cancel = [&](const char* reason) {
         wake = {};
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        S31GreetingHandoff::binding_wake.store(false);
+#endif
         if (protocol_) protocol_->CancelProfileWakeRequest();
         audio_service_.CancelColdWake();
         ESP_LOGW(TAG, "S31_WAKE_NOT_ADMITTED ticket=%lu cause=%s", static_cast<unsigned long>(token), reason);
@@ -1889,6 +2175,10 @@ void Application::HandleStateChangedEvent() {
         SetDeviceState(kDeviceStateSpeaking);
         return;
     }
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    S31WakeInput::Get().SetStandby(new_state == kDeviceStateIdle);
+    if (new_state == kDeviceStateIdle) S31GreetingHandoff::binding_wake.store(false);
+#endif
     clock_ticks_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
@@ -1923,6 +2213,8 @@ void Application::HandleStateChangedEvent() {
                     static_cast<S31LearningDisplay*>(display)->SetWakeIdentityName("");
                 }
             }
+            if (new_state == kDeviceStateIdle)
+                ConfirmListenIdle(protocol_.get(), audio_service_.IsWakeWordRunning());
 #endif
             break;
         case kDeviceStateConnecting:
@@ -1975,19 +2267,31 @@ void Application::HandleStateChangedEvent() {
 
             if (listening_mode_ != kListeningModeRealtime || !standby_reminder_id_.empty()) {
                 audio_service_.EnableVoiceProcessing(false);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                audio_service_.EnableWakeWordDetection(active_wake_identity.Valid() || audio_service_.IsAfeWakeWord());
+#else
                 // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+#endif
             }
             // The ordered TTS start resets the decoder before accepting audio.
             break;
         case kDeviceStateNotifying:
             display->SetStatus(Lang::Strings::SPEAKING);
             audio_service_.EnableVoiceProcessing(false);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            audio_service_.EnableWakeWordDetection(active_wake_identity.Valid() || audio_service_.IsAfeWakeWord());
+#else
             audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+#endif
             break;
         case kDeviceStateWifiConfiguring:
             audio_service_.EnableVoiceProcessing(false);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            audio_service_.EnableWakeWordDetection(active_wake_identity.Valid());
+#else
             audio_service_.EnableWakeWordDetection(false);
+#endif
             break;
         default:
             // Do nothing
@@ -2132,6 +2436,10 @@ void Application::ConfigureWakeWordForListening() {
         }
         return;
     }
+    if (active_wake_identity.Valid()) {
+        if (!audio_service_.IsWakeWordRunning()) audio_service_.EnableWakeWordDetection(true);
+        return;
+    }
 #endif
 #ifdef CONFIG_WAKE_WORD_DETECTION_IN_LISTENING
     // Enable wake word detection in listening mode (configured via Kconfig)
@@ -2146,6 +2454,8 @@ void Application::ConfigureWakeWordForListening() {
 void Application::BeginListeningWakeGreeting() {
     if (!protocol_ || !protocol_->IsAudioChannelOpened() || pending_listening_wake.ticket) {
         if (protocol_ && protocol_->SupportsWakeFlow()) {
+            if (protocol_->IsAudioChannelOpened() && S31GreetingHandoff::peer.load())
+                deferred_listening_wake_session = protocol_->session_id();
             ESP_LOGW(TAG, "S31_FLOW_WAKE_COALESCED pending=%d", int(pending_listening_wake.ticket != 0));
             ConfigureWakeWordForListening();
         }
@@ -2156,19 +2466,26 @@ void Application::BeginListeningWakeGreeting() {
     const auto ticket = listening_wake_sequence;
     uint32_t capture_before = 0;
     listening_wake_active.store(true);
+    const auto binding_before = S31GreetingHandoff::binding_wake.exchange(S31GreetingHandoff::peer.load());
     if (!audio_service_.BeginListeningWakeGreeting(ticket, capture_before)) {
+        S31GreetingHandoff::binding_wake.store(binding_before);
         listening_wake_active.store(false);
         // The existing cold greeting may still be playing. Its drain will
         // restore the detector without allowing two prompts to overlap.
+        if (S31GreetingHandoff::peer.load())
+            deferred_listening_wake_session = protocol_->session_id();
         if (!audio_service_.WakeGreetingInProgress())
             ConfigureWakeWordForListening();
         return;
     }
     receiving_tts_ = false;
     aborted_ = true;
+    if (GetDeviceState() == kDeviceStateSpeaking)
+        SetDeviceState(kDeviceStateListening);
     audio_stop_fence_.Cancel();
     audio_service_.ResetDecoder();
     pending_listening_wake = {ticket, capture_before, false, protocol_->session_id()};
+    deferred_listening_wake_session.clear();
     // Playback is already queued on the board before this ordered notice.
     pending_listening_wake.sent = protocol_->SendListeningWakePrompt(ticket, capture_before, false);
     if (protocol_->SupportsOwnerPause()) ConfigureWakeWordForListening();
@@ -2184,7 +2501,10 @@ void Application::AdvanceListeningWakeGreeting() {
     bool played = false;
     int64_t first_audio_ms = -1;
     uint32_t playback_end_sample = 0;
-    if (!same_session || GetDeviceState() != kDeviceStateListening) {
+    const auto state = GetDeviceState();
+    const bool owns_prompt = state == kDeviceStateListening ||
+                              (S31GreetingHandoff::peer.load() && state == kDeviceStateSpeaking);
+    if (!same_session || !owns_prompt) {
         audio_service_.CancelListeningWakeGreeting(pending.ticket);
     } else if (!audio_service_.TakeListeningWakeGreeting(
                    pending.ticket, played, first_audio_ms, playback_end_sample)) {

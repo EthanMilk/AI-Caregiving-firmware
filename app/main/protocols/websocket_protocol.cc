@@ -10,6 +10,8 @@
 #include "websocket_audio.h"
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
 #include "s31_local_barge.h"
+#include "audio/s31_playback_flow.h"
+#include "audio/s31_greeting_handoff.h"
 #endif
 
 #include <esp_log.h>
@@ -35,6 +37,26 @@ Protocol* opening_wake = nullptr;  // read/written only by the synchronous main-
 bool upgraded_link_lost = false;
 constexpr EventBits_t kWakeReady = BIT3;
 std::mutex incoming_clock_mutex;
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+std::atomic<bool> listen_window_peer{false};
+std::mutex listen_window_mutex;
+struct ListenWindowKey {
+    const Protocol* peer = nullptr;
+    std::string session;
+    const char* kind = "";
+    uint32_t ticket = 0;
+};
+ListenWindowKey listen_window_key;
+
+void RememberListeningWindow(const Protocol* peer, const std::string& session,
+                             const char* kind, uint32_t ticket) {
+    if (!listen_window_peer.load())
+        return;
+    std::lock_guard<std::mutex> lock(listen_window_mutex);
+    listen_window_key = {peer, session, kind, ticket};
+    S31GreetingHandoff::binding_wake.store(false);
+}
+#endif
 }
 
 bool Protocol::OpenPendingWakeChannel(bool& transport_lost) {
@@ -52,7 +74,12 @@ Protocol::WakeAdmission Protocol::SendProfileWakeRequest(
     if (!token || wake_peer.load() != this || !wake_receipts.load()) return WakeAdmission::Failed;
     xEventGroupClearBits(wake_events, kWakeReady);
     wake_ticket.store(token);
-    if (SendLocalProfileWake(name, revision, token)) return PollProfileWakeRequest(token);
+    if (SendLocalProfileWake(name, revision, token)) {
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        RememberListeningWindow(this, session_id_, "idle", token);
+#endif
+        return PollProfileWakeRequest(token);
+    }
     CancelProfileWakeRequest();
     return IsAudioChannelOpened() ? WakeAdmission::Failed : WakeAdmission::Disconnected;
 }
@@ -126,6 +153,9 @@ bool Protocol::SendOwnerPauseEvents() {
             cJSON_AddNumberToObject(root, "capture_sample", event.sample);
             cJSON_AddNumberToObject(root, "elapsed_ms", event.elapsed_ms);
             cJSON_AddBoolToObject(root, "wake", event.wake);
+            if (event.wake && (strcmp(event.phase, "named_cut") == 0 ||
+                               strcmp(event.phase, "named_drained") == 0))
+                cJSON_AddNumberToObject(root, "board_ms", uint32_t(esp_timer_get_time() / 1000));
             if (event.question_cue) cJSON_AddNumberToObject(root, "cue_sample", event.cue_sample);
             if (event.parent_ticket) cJSON_AddNumberToObject(root, "parent_ticket", event.parent_ticket);
             auto* body = cJSON_PrintUnformatted(root);
@@ -133,6 +163,8 @@ bool Protocol::SendOwnerPauseEvents() {
             cJSON_free(body);
             cJSON_Delete(root);
             if (!sent) return false;
+            if (event.wake && strcmp(event.phase, "named_cut") == 0)
+                RememberListeningWindow(this, session_id_, "interrupt", event.ticket);
         }
     }
 #endif
@@ -168,8 +200,55 @@ bool Protocol::SendListeningWakePrompt(uint32_t ticket, uint32_t capture_before,
     cJSON_Delete(event);
     const bool sent = data && SendText(data);
     cJSON_free(data);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    if (sent && !finished)
+        RememberListeningWindow(this, session_id_, "listening", ticket);
+#endif
     return sent;
 }
+
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+bool Protocol::MatchesListeningWindow(const std::string& kind, uint32_t ticket) const {
+    std::lock_guard<std::mutex> lock(listen_window_mutex);
+    return listen_window_peer.load() && ticket && listen_window_key.peer == this &&
+           listen_window_key.session == session_id_ && listen_window_key.kind == kind &&
+           listen_window_key.ticket == ticket;
+}
+
+bool Protocol::SendColdGreetingEnd(uint32_t ticket, uint32_t playback_end_sample, int clip) {
+    if (!MatchesListeningWindow("idle", ticket)) return false;
+    auto* event = cJSON_CreateObject();
+    if (!event) return false;
+    cJSON_AddStringToObject(event, "type", "listen");
+    cJSON_AddStringToObject(event, "state", "s31_cold_greeting_end");
+    cJSON_AddStringToObject(event, "session_id", session_id_.c_str());
+    cJSON_AddNumberToObject(event, "ticket", ticket);
+    cJSON_AddNumberToObject(event, "playback_end_sample", playback_end_sample);
+    cJSON_AddNumberToObject(event, "clip", clip);
+    char* data = cJSON_PrintUnformatted(event);
+    cJSON_Delete(event);
+    const bool sent = data && SendText(data);
+    cJSON_free(data);
+    return sent;
+}
+
+bool Protocol::SendListeningWindowAck(const std::string& kind, uint32_t ticket, const char* result) {
+    auto* event = cJSON_CreateObject();
+    if (!event) return false;
+    cJSON_AddStringToObject(event, "type", "listen");
+    cJSON_AddStringToObject(event, "state", "s31_listen_window_ack");
+    cJSON_AddStringToObject(event, "session_id", session_id_.c_str());
+    cJSON_AddStringToObject(event, "wake_kind", kind.c_str());
+    cJSON_AddNumberToObject(event, "ticket", ticket);
+    cJSON_AddStringToObject(event, "result", result);
+    if (strcmp(result, "idle") == 0) cJSON_AddBoolToObject(event, "wake_ready", true);
+    char* data = cJSON_PrintUnformatted(event);
+    cJSON_Delete(event);
+    const bool sent = data && SendText(data);
+    cJSON_free(data);
+    return sent;
+}
+#endif
 
 WebsocketProtocol::WebsocketProtocol(std::string auth_ota_url)
     : auth_ota_url_(std::move(auth_ota_url)) {
@@ -180,6 +259,7 @@ WebsocketProtocol::WebsocketProtocol(std::string auth_ota_url)
     listening_wake_prompt.store(false);
     owner_pause_peer.store(false);
     wake_flow_peer.store(false);
+    S31GreetingHandoff::question_cue_immediate.store(false);
 }
 
 WebsocketProtocol::~WebsocketProtocol() {
@@ -466,10 +546,21 @@ bool WebsocketProtocol::OpenAudioChannel() {
                 return;
             }
             int duration = server_frame_duration_;
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            uint32_t wire_sequence = 0;
+#endif
             if (UsesShortFrames()) {
                 size_t prefix = 3;
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-                if (S31LocalBarge::Get().Reversible()) {
+                if (frame.size > 3 && frame.payload[0] == 'X' && frame.payload[1] == 'Q') {
+                    prefix += 16 + sizeof(uint32_t);
+                    if (frame.size <= prefix ||
+                            !S31PlaybackFlow::Get().AcceptWire(session_id_, frame.payload + 3))
+                        return;
+                    std::memcpy(&wire_sequence, frame.payload + 19, sizeof(wire_sequence));
+                    wire_sequence = ntohl(wire_sequence);
+                    if (!wire_sequence) return;
+                } else if (S31LocalBarge::Get().Reversible()) {
                     prefix += 16;
                     if (frame.size <= prefix || frame.payload[0] != 'X' || frame.payload[1] != 'G' ||
                             !S31LocalBarge::Get().AcceptWireSentence(session_id_, frame.payload + 3))
@@ -488,11 +579,15 @@ bool WebsocketProtocol::OpenAudioChannel() {
                 frame.size -= prefix;
             }
             if (on_incoming_audio_) {
-                on_incoming_audio_(std::make_unique<AudioStreamPacket>(AudioStreamPacket{
+                auto packet = std::make_unique<AudioStreamPacket>(AudioStreamPacket{
                     .sample_rate = server_sample_rate_,
                     .frame_duration = duration,
                     .timestamp = frame.timestamp,
-                    .payload = std::vector<uint8_t>(frame.payload, frame.payload + frame.size)}));
+                    .payload = std::vector<uint8_t>(frame.payload, frame.payload + frame.size)});
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                packet->capture_sequence = wire_sequence;
+#endif
+                on_incoming_audio_(std::move(packet));
             }
         } else {
             // Parse JSON data
@@ -644,16 +739,23 @@ std::string WebsocketProtocol::GetHelloMessage() {
         cJSON_AddBoolToObject(features, "s31_reply_notice_v1", true);
         cJSON_AddBoolToObject(features, "s31_wake_ready_v1", true);
         cJSON_AddBoolToObject(features, "s31_listening_wake_prompt_v1", true);
+        cJSON_AddBoolToObject(features, "s31_listen_window_v1", true);
+        cJSON_AddBoolToObject(features, "s31_cold_greeting_end_v1", true);
         cJSON_AddBoolToObject(features, "s31_owner_pause_v1", true);
         cJSON_AddBoolToObject(features, "s31_wake_flow_v1", true);
         cJSON_AddBoolToObject(features, "s31_question_cue_v1", true);
         cJSON_AddBoolToObject(features, "s31_question_cue_v2", true);
         cJSON_AddBoolToObject(features, "s31_question_cue_v3", true);
         cJSON_AddBoolToObject(features, "s31_question_cue_v4", true);
+        cJSON_AddBoolToObject(features, "s31_question_cue_v5", true);
+        cJSON_AddBoolToObject(features, "s31_single_question_cue_v1", true);
         cJSON_AddBoolToObject(features, "s31_speech_end_v1", true);
         cJSON_AddBoolToObject(features, "s31_named_wake_cut_v1", true);
+        cJSON_AddBoolToObject(features, "s31_playback_flow_v2", true);
         cJSON_AddBoolToObject(features, "s31_stream_wake_v1", true);
+        cJSON_AddBoolToObject(features, "s31_wake_route_v1", true);
         cJSON_AddBoolToObject(features, "s31_repeat_wake_v1", true);
+        cJSON_AddBoolToObject(features, "s31_greeting_handoff_v1", true);
 #endif
 #endif
     }
@@ -749,6 +851,16 @@ void WebsocketProtocol::ParseServerHello(const cJSON* root) {
         cJSON_IsTrue(cJSON_GetObjectItem(features, "s31_wake_flow_v1"));
     owner_pause_peer.store(owner_pause);
     wake_flow_peer.store(wake_flow);
+    listen_window_peer.store(wake_flow && !session_id_.empty() &&
+        cJSON_IsTrue(cJSON_GetObjectItem(features, "s31_listen_window_v1")));
+    S31GreetingHandoff::peer.store(listen_window_peer.load() &&
+        cJSON_IsTrue(cJSON_GetObjectItem(features, "s31_greeting_handoff_v1")));
+    S31GreetingHandoff::question_cue_immediate.store(wake_flow &&
+        cJSON_IsTrue(cJSON_GetObjectItem(features, "s31_question_cue_v5")));
+    {
+        std::lock_guard<std::mutex> lock(listen_window_mutex);
+        listen_window_key = {};
+    }
     Application::GetInstance().GetAudioService().EnableOwnerPause(owner_pause, wake_flow);
     Application::GetInstance().GetAudioService().EnableNamedWakeCut(wake_flow &&
         cJSON_IsTrue(cJSON_GetObjectItem(features, "s31_named_wake_cut_v1")));

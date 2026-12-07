@@ -27,6 +27,7 @@
 #include <functional>
 #include <mutex>
 
+#include "sdkconfig.h"
 #include "wifi_station.h"
 
 class WifiStation;
@@ -92,6 +93,9 @@ public:
     // ==================== Config AP Mode ====================
     
     void StartConfigAp();  // Non-blocking, auto-stops station if active
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    void OnLocalPinChanged(std::function<void(std::string, std::string)> callback);
+#endif
     void StopConfigAp();   // Non-blocking
     
     bool IsConfigMode() const;

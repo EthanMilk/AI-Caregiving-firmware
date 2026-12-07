@@ -1,6 +1,7 @@
 #include "afe_audio_engine.h"
 
 #include <cassert>
+#include <array>
 #include <cstring>
 #include <string_view>
 #include <vector>
@@ -12,8 +13,52 @@
 
 #include "audio_service.h"
 #include "wake_words/custom_wake_word.h"
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+#include "boards/espressif/esp-vocat-s31/playback_capture_gain.h"
+#include "audio/s31_wake_input.h"
+#include "audio/s31_wake_evidence.h"
+#endif
 
 #define TAG "AfeAudioEngine"
+
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+namespace {
+// Standby has no speaker reference to cancel. Keep the wake front end and
+// MultiNet on the existing worker, independent of the duplex AFE fetch.
+constexpr EventBits_t kStandbyPcmReady = 1 << 3;
+class StandbyPcm {
+public:
+    void Push(const std::vector<int16_t>& pcm, size_t channels) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t i = 0; i < pcm.size(); i += channels) {
+            if (count_ == samples_.size()) {
+                begin_ = (begin_ + 1) % samples_.size();
+                --count_;
+            }
+            samples_[(begin_ + count_) % samples_.size()] = pcm[i];
+            ++count_;
+        }
+    }
+    void Take(std::vector<int16_t>& pcm) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pcm.resize(count_);
+        for (size_t i = 0; i < count_; ++i)
+            pcm[i] = samples_[(begin_ + i) % samples_.size()];
+        begin_ = count_ = 0;
+    }
+    void Clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        begin_ = count_ = 0;
+    }
+private:
+    std::mutex mutex_;
+    std::array<int16_t, 2560> samples_{};
+    size_t begin_ = 0, count_ = 0;
+};
+StandbyPcm standby_pcm;
+std::mutex afe_state_mutex;
+}
+#endif
 
 #if CONFIG_USE_AUDIO_PROCESSOR
 static constexpr bool kUseAfeForVoiceProcessing = true;
@@ -84,6 +129,9 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         wake_detector_ = WakeDetector::kMultiNet;
         custom_wake_word_ = std::make_unique<CustomWakeWord>();
         custom_wake_word_->OnWakeWordDetected([this](const std::string& wake_word) {
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            S31WakeInput::Get().Match();
+#endif
             last_detected_wake_word_ = wake_word;
             xEventGroupClearBits(event_group_, kWakeWordEnabled);
             UpdateActiveState();
@@ -277,6 +325,15 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 
 void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     EventBits_t bits = xEventGroupGetBits(event_group_);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    S31WakeInput::Get().Mic();
+    if (wake_detector_ == WakeDetector::kMultiNet && S31WakeInput::Get().Standby() &&
+        (bits & kWakeWordEnabled) && !(bits & kVoiceProcessingEnabled) && !codec_->output_enabled()) {
+        standby_pcm.Push(data, codec_->input_channels());
+        xEventGroupSetBits(event_group_, kStandbyPcmReady);
+        return;
+    }
+#endif
     if ((bits & kVoiceProcessingEnabled) && !kUseAfeForVoiceProcessing) {
         OutputRawAudio(data);
     }
@@ -300,11 +357,22 @@ void AfeAudioEngine::EnableWakeWordDetection(bool enable) {
     if (!HasWakeWord()) {
         return;
     }
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    // The listening and speaking transitions may both arm the same engine.
+    // Calling MultiNet Start twice discards its partial command and preroll.
+    if (enable && (xEventGroupGetBits(event_group_) & kWakeWordEnabled)) {
+        return;
+    }
+#endif
 
     // WakeNet enable/disable on the AFE instance is applied by ProcessingTask
     // (see ApplyAfeControls), driven by the kWakeWordEnabled bit.
     if (enable) {
         if (wake_detector_ == WakeDetector::kMultiNet) {
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            standby_pcm.Clear();
+            S31WakeInput::Get().Arm();
+#endif
             custom_wake_word_->Start();
         }
         xEventGroupSetBits(event_group_, kWakeWordEnabled);
@@ -385,6 +453,11 @@ void AfeAudioEngine::OnVadStateChange(std::function<void(bool speaking)> callbac
 }
 
 void AfeAudioEngine::UpdateActiveState() {
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    // The main and detector tasks both change the source flags. Serialize
+    // deriving kAfeActive so a stale snapshot cannot park the newer activation.
+    std::lock_guard<std::mutex> state_lock(afe_state_mutex);
+#endif
     EventBits_t bits = xEventGroupGetBits(event_group_);
     const bool afe_active =
         afe_data_ != nullptr && ((bits & kWakeWordEnabled) ||
@@ -445,7 +518,11 @@ void AfeAudioEngine::ApplyAfeControls() {
         // detector must not lose quiet speech to the echo suppressor. Keep AEC
         // for duplex conversation, including playback and interruption capture.
         const bool idle_multinet =
-            wake_detector_ == WakeDetector::kMultiNet && !(bits & kVoiceProcessingEnabled);
+            wake_detector_ == WakeDetector::kMultiNet && !(bits & kVoiceProcessingEnabled)
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            && !codec_->output_enabled()
+#endif
+            ;
         const bool enable_aec =
             !idle_multinet && ((bits & kWakeWordEnabled) ||
                                (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled)));
@@ -468,9 +545,24 @@ void AfeAudioEngine::ApplyPendingReset() {
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     input_buffer_.clear();
     afe_iface_->reset_buffer(afe_data_);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    S31WakeEvidence::Get().DetectorReset();
+#endif
 }
 
 void AfeAudioEngine::ProcessingTask() {
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    std::vector<int16_t> normalized_capture;
+    normalized_capture.reserve(afe_iface_->get_fetch_chunksize(afe_data_));
+    std::vector<int16_t> idle_pcm;
+    idle_pcm.reserve(2560);
+    const auto use_standby_input = [this] {
+        const auto bits = xEventGroupGetBits(event_group_);
+        return wake_detector_ == WakeDetector::kMultiNet && S31WakeInput::Get().Standby() &&
+               (bits & kWakeWordEnabled) && !(bits & kVoiceProcessingEnabled) && !codec_->output_enabled();
+    };
+    bool standby_input = false;
+#endif
     while (true) {
         xEventGroupWaitBits(event_group_, kAfeActive, pdFALSE, pdTRUE, portMAX_DELAY);
         ApplyPendingReset();
@@ -483,7 +575,29 @@ void AfeAudioEngine::ProcessingTask() {
             ApplyAfeControls();
         }
         const uint32_t generation = control_generation_.load();
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        if (use_standby_input()) {
+            standby_input = true;
+            xEventGroupWaitBits(event_group_, kStandbyPcmReady, pdTRUE, pdFALSE, pdMS_TO_TICKS(24));
+            standby_pcm.Take(idle_pcm);
+            if (!idle_pcm.empty() && use_standby_input() && generation == control_generation_.load()) {
+                const auto consumed = custom_wake_word_->FeedMono(idle_pcm.data(), idle_pcm.size(), true);
+                if (consumed) S31WakeInput::Get().Fed(true, consumed);
+            }
+            continue;
+        }
+        if (standby_input) {
+            standby_input = false;
+            standby_pcm.Clear();
+            // Reset stale duplex reference on its owning task before resuming.
+            reset_pending_ = true;
+            ApplyPendingReset();
+            ApplyAfeControls();
+        }
+        auto* result = afe_iface_->fetch_with_delay(afe_data_, pdMS_TO_TICKS(48));
+#else
         auto* result = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
+#endif
         if (generation != control_generation_.load() ||
             (xEventGroupGetBits(event_group_) & kAfeActive) == 0) {
             // A disable/re-enable may make an old blocked fetch return after the
@@ -492,15 +606,33 @@ void AfeAudioEngine::ProcessingTask() {
             continue;
         }
         if (result == nullptr || result->ret_value == ESP_FAIL) {
-            if (result != nullptr) {
+            if (result != nullptr
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                && !S31WakeInput::Get().Standby()
+#endif
+            ) {
                 ESP_LOGW(TAG, "AFE fetch failed: %d", result->ret_value);
             }
             continue;
         }
 
         EventBits_t bits = xEventGroupGetBits(event_group_);
-        output_level_.Add(result->data, result->data_size / sizeof(int16_t));
         const int64_t now = esp_timer_get_time();
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        S31WakeInput::Get().Afe();
+        afe_fetch_result_t normalized_result;
+        const auto& gain = S31PlaybackCaptureGain::Get();
+        const int correction = gain.GainAt(uint32_t(now / 1000));
+        if (correction != S31PlaybackCaptureGain::kUnity && result->data && result->data_size > 0) {
+            normalized_capture.resize(result->data_size / sizeof(int16_t));
+            S31PlaybackCaptureGain::Apply(result->data, normalized_capture.data(),
+                                           normalized_capture.size(), correction);
+            normalized_result = *result;
+            normalized_result.data = normalized_capture.data();
+            result = &normalized_result;
+        }
+#endif
+        output_level_.Add(result->data, result->data_size / sizeof(int16_t));
         if (now - level_log_time_ >= 10000000) {
             ESP_LOGI(TAG,
                      "AFE output: samples=%llu mean_abs=%lu peak=%lu clipped=%lu wake=%d voice=%d",
@@ -523,7 +655,17 @@ void AfeAudioEngine::ProcessingTask() {
 
 void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
     if (wake_detector_ == WakeDetector::kMultiNet) {
-        custom_wake_word_->FeedMono(result->data, result->data_size / sizeof(int16_t));
+        const auto samples = result->data_size / sizeof(int16_t);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        if (result->data && result->data_size > 0) {
+            S31WakeEvidence::Get().DetectorFeed(result->data, samples,
+                                               uint32_t(esp_timer_get_time() / 1000));
+        }
+        const auto consumed = custom_wake_word_->FeedMono(result->data, samples, false);
+        if (consumed) S31WakeInput::Get().Fed(false, consumed);
+#else
+        custom_wake_word_->FeedMono(result->data, samples);
+#endif
         return;
     }
 

@@ -6,17 +6,18 @@
 #include <cstdint>
 #include <cstddef>
 #include "s31_local_barge.h"
-#include "audio/s31_wake_playback_gain.h"
+#include "audio/s31_near_voice.h"
+#include "audio/s31_playback_flow.h"
 
 // Compare the microphone with actual DMA playback over a short range of acoustic
-// delays. A missing DMA reference is never evidence of double-talk. This detector
-// is used only to reduce speaker gain temporarily, never to execute a command.
+// delays. A missing DMA reference cannot establish double talk. A near-speech
+// hint does not execute a wake command.
 class S31NearSpeech {
 public:
     void Reset() { *this = S31NearSpeech{}; }
 
     void Feed(const int16_t* data, size_t frames, bool paired, uint32_t now_ms,
-              uint32_t capture_end) {
+              uint32_t capture_end, float microphone_gain) {
         if (!paired || (have_capture_ && capture_end - previous_end_ != frames)) {
             S31LocalBarge::Get().Raw(now_ms, capture_end, 0, 0, false, false, false);
             Reset();
@@ -41,7 +42,7 @@ public:
             if (filled_windows_ < 3)
                 ++filled_windows_;
             const uint32_t end = capture_end - uint32_t(frames - i - 1);
-            if (filled_windows_ >= 3 && ObserveWindow(now_ms, end)) {
+            if (filled_windows_ >= 3 && ObserveWindow(now_ms, end, microphone_gain)) {
                 last_near_ms_ = now_ms;
                 window_end_ = end;
                 valid_ = true;
@@ -55,7 +56,7 @@ public:
 private:
     static constexpr unsigned kWindow = S31LocalBarge::kRawWindowSamples / 8;
     static constexpr unsigned kRing = 256, kDelay = 96;
-    bool ObserveWindow(uint32_t stamp, uint32_t end) const {
+    bool ObserveWindow(uint32_t stamp, uint32_t end, float microphone_gain) const {
         float mic_power = 0, recent_far = 0;
         for (unsigned i = 0; i < kWindow; ++i) {
             const auto j = index_ - kWindow + i;
@@ -67,8 +68,12 @@ private:
         // carry a soft syllable below the ordinary double-talk trigger level.
         // Continue searching all echo delays and keep the pitch/voice checks.
         const bool render_quiet = recent_far <= kWindow * 65.f * 65.f;
-        const float floor = render_quiet && mic_power > 4.f * recent_far ? 72.5f : 145.f;
-        bool independent = mic_power >= kWindow * floor * floor;
+        // Preserve the thresholds after moving gain out of the ADC. The
+        // correlation below uses the actual paired PCM.
+        const float rated_power = mic_power * microphone_gain * microphone_gain;
+        const float floor = render_quiet && rated_power > 4.f * recent_far ? 72.5f : 145.f;
+        bool independent = rated_power >= kWindow * floor * floor;
+        float strongest = 0, strongest_far = 1;
         for (unsigned lag = 0; independent && lag <= kDelay; ++lag) {
             float cross = 0, far_power = 0;
             for (unsigned i = 0; i < kWindow; ++i) {
@@ -77,8 +82,14 @@ private:
                 cross += mic_[j % kWindow] * ref;
                 far_power += ref * ref;
             }
-            if (far_power > kWindow * 12.f * 12.f && cross * cross > .46f * mic_power * far_power)
-                independent = false;
+            if (far_power > kWindow * 12.f * 12.f) {
+                const float squared = cross * cross;
+                if (squared * strongest_far > strongest * far_power) {
+                    strongest = squared;
+                    strongest_far = far_power;
+                }
+                if (squared > .46f * mic_power * far_power) independent = false;
+            }
         }
         bool pitched = false;
         if (independent) {
@@ -97,11 +108,14 @@ private:
                 pitched = xy > 0 && xy * xy > .38f * xx * yy;
             }
         }
-        S31LocalBarge::Get().Raw(stamp, end, mic_power / kWindow, recent_far / kWindow,
+        S31LocalBarge::Get().Raw(stamp, end, rated_power / kWindow, recent_far / kWindow,
                                  independent, pitched, true);
-        if (independent && pitched && recent_far >= kWindow * 55.f * 55.f)
-            S31WakePlaybackGain::Get().NearWindow(stamp);
-        return independent && mic_power >= kWindow * 260.f * 260.f &&
+        if (independent && pitched && recent_far >= kWindow * 55.f * 55.f) {
+            S31NearVoice::Get().NearWindow(stamp);
+            S31PlaybackFlow::Get().EchoVote(stamp, end, unsigned(1024.f * strongest / (mic_power * strongest_far)),
+                                           unsigned(mic_power / kWindow), unsigned(recent_far / kWindow));
+        }
+        return independent && rated_power >= kWindow * 260.f * 260.f &&
                recent_far >= kWindow * 55.f * 55.f;
     }
     std::array<int16_t, kWindow> mic_{};

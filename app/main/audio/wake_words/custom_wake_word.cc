@@ -305,15 +305,19 @@ void CustomWakeWord::FeedMono(const int16_t* data, size_t samples) {
     FeedSamples(data, samples, true);
 }
 
-void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono) {
+size_t CustomWakeWord::FeedMono(const int16_t* data, size_t samples, bool standby) {
+    return FeedSamples(data, samples, true, standby);
+}
+
+size_t CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono, bool standby) {
     if (multinet_model_data_ == nullptr || data == nullptr || samples == 0) {
-        return;
+        return 0;
     }
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     // Check running state inside lock to avoid TOCTOU race with Stop()
     if (!running_) {
-        return;
+        return 0;
     }
 
     const auto generation = control_generation_.load();
@@ -342,7 +346,25 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
         input_buffer_.insert(input_buffer_.end(), data, data + samples);
     }
 
-    int chunksize = multinet_->get_samp_chunksize(multinet_model_data_);
+    const int chunksize = multinet_->get_samp_chunksize(multinet_model_data_);
+    if (chunksize <= 0) return 0;
+    size_t consumed = 0;
+    const auto current_generation = [&] {
+        return running_ && control_generation_.load() == generation;
+    };
+    const auto reopen_with_preroll = [&] {
+        multinet_->clean(multinet_model_data_);
+        return detector_preroll_.Replay([&](const int16_t* frame) {
+            if (!current_generation()) return false;
+            // A retained frame may seed the model, but only the new frame
+            // can emit a wake.
+            if (multinet_->detect(multinet_model_data_, const_cast<int16_t*>(frame)) !=
+                    ESP_MN_STATE_DETECTING) {
+                multinet_->clean(multinet_model_data_);
+            }
+            return true;
+        });
+    };
     while (input_buffer_.size() >= chunksize) {
 #if CONFIG_SEND_WAKE_WORD_DATA
         wake_word_audio_cache_.Store(input_buffer_.data(), chunksize);
@@ -371,32 +393,35 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
         // Use raw energy for the onset boundary. Digital gain must not turn
         // stationary room noise into a permanently active speech window.
         if (align_speech_window_ && speech_window_.Observe(input_buffer_.data(), chunksize)) {
-            // Silence alone can leave a continuously running 3s command window
+            // Silence alone can leave a continuously running command window
             // almost expired when the next keyword starts. Re-align before the
             // new speech; retain the quiet beginning of a distant syllable.
-            multinet_->clean(multinet_model_data_);
             ++window_restarts_;
-            const bool replayed = detector_preroll_.Replay([&](const int16_t* frame) {
-                if (!running_ || control_generation_.load() != generation)
-                    return false;
-                // History alone cannot emit a wake or cross a Start/Stop boundary.
-                const auto prior_state =
-                    multinet_->detect(multinet_model_data_, const_cast<int16_t*>(frame));
-                if (prior_state != ESP_MN_STATE_DETECTING) {
-                    multinet_->clean(multinet_model_data_);
-                }
-                return true;
-            });
-            if (!replayed) {
+            if (!reopen_with_preroll()) {
                 input_buffer_.clear();
-                return;
+                return consumed;
             }
         }
-        if (!running_ || control_generation_.load() != generation) {
+        if (!current_generation()) {
             input_buffer_.clear();
-            return;
+            return consumed;
         }
         esp_mn_state_t mn_state = multinet_->detect(multinet_model_data_, detector_input);
+        if (mn_state == ESP_MN_STATE_TIMEOUT) {
+            ++detector_timeouts_;
+            if (standby && detector_preroll_.samples() != 0) {
+                // A keyword can straddle the timer even if room noise prevents
+                // the quiet/onset detector from starting a fresh window.
+                if (!reopen_with_preroll() || !current_generation()) {
+                    input_buffer_.clear();
+                    return consumed;
+                }
+                mn_state = multinet_->detect(multinet_model_data_, detector_input);
+                if (mn_state == ESP_MN_STATE_DETECTED)
+                    ESP_LOGW(TAG, "S31_WAKE_MODEL_RECOVERED path=standby samples=%u",
+                             unsigned(detector_preroll_.samples()));
+            }
+        }
         const int64_t inference_elapsed = esp_timer_get_time() - inference_start;
         if (inference_elapsed > detector_max_inference_us_)
             detector_max_inference_us_ = inference_elapsed;
@@ -406,18 +431,18 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
 
         // A stop/restart can occur while detect() is running. An old result
         // must not wake the newly activated session, even if running_ is true.
-        if (!running_ || control_generation_.load() != generation) {
+        if (!current_generation()) {
             input_buffer_.clear();
-            return;
+            return consumed;
         }
+        consumed += chunksize;
 
-        if (mn_state == ESP_MN_STATE_TIMEOUT)
-            ++detector_timeouts_;
-        if (detector_level_.samples() >= 160000) {
-            ESP_LOGI(TAG,
-                     "Wake detector input: samples=%llu mean_abs=%lu peak=%lu clipped=%lu "
+        if (detector_level_.samples() >= 480000) {
+            ESP_LOGW(TAG,
+                     "S31_WAKE_MODEL standby=%d samples=%llu mean_abs=%lu peak=%lu clipped=%lu "
                      "frontend_max_us=%lld enhanced=%d failed=%d onset_resets=%lu timeouts=%lu "
                      "inference_max_us=%lld",
+                     int(standby),
                      static_cast<unsigned long long>(detector_level_.samples()),
                      static_cast<unsigned long>(detector_level_.mean_abs()),
                      static_cast<unsigned long>(detector_level_.peak()),
@@ -450,9 +475,9 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
                     continue;
                 }
                 auto& command = commands_[command_id - 1];
-                ESP_LOGI(TAG, "Custom wake word detected: command_id=%d, string=%s, prob=%f",
-                         command_id, command.command.c_str(), mn_result->prob[i]);
                 if (command.action == "wake") {
+                    ESP_LOGW(TAG, "S31_WAKE_MODEL_MATCH standby=%d command=%d score=%.3f",
+                             int(standby), command_id, mn_result->prob[i]);
                     last_detected_wake_word_ = command.text;
                     running_ = false;
                     input_buffer_.clear();
@@ -473,10 +498,11 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
 
         if (!running_ || control_generation_.load() != generation) {
             input_buffer_.clear();
-            return;
+            return consumed;
         }
         input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunksize);
     }
+    return consumed;
 }
 
 size_t CustomWakeWord::GetFeedSize() {

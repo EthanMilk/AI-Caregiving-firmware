@@ -33,6 +33,8 @@ private:
                               gpio_num_t din);
 
     virtual int Read(int16_t* dest, int samples) override;
+
+protected:
     virtual int Write(const int16_t* data, int samples) override;
 
 public:

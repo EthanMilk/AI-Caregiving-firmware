@@ -17,6 +17,7 @@
 #include "s31_learning_display.h"
 #include "s31_tx_drain.h"
 #include "audio/s31_greeting_timing.h"
+#include "audio/s31_cold_greeting_dma.h"
 #include "settings.h"
 #include "wifi_board.h"
 
@@ -31,6 +32,17 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+
+// The S31 image is linked with the same pinned IDF driver. Only the board
+// codec reads the driver's current TX write slot and position.
+// The unused LP channel declaration in this C header uses _Atomic T.
+#include <stdatomic.h>
+#pragma push_macro("_Atomic")
+#undef _Atomic
+#define _Atomic
+#include "i2s_private.h"
+#pragma pop_macro("_Atomic")
+#undef MAX
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -43,6 +55,129 @@
 #ifdef S31_WAKE_ACCEPTANCE_DIAGNOSTICS
 #include "s31_wake_identity.h"
 #endif
+
+namespace S31ColdGreetingDma {
+namespace {
+portMUX_TYPE tail_lock = portMUX_INITIALIZER_UNLOCKED;
+enum class WriteKind { Greeting, Cue, Answer };
+struct WriteWatch {
+    uint32_t ticket = 0;
+    WriteKind kind = WriteKind::Greeting;
+};
+
+struct DmaMark {
+    const void* slot = nullptr;
+    size_t samples_to_end = 0;
+    int64_t time_us = 0;
+
+    void Mark(const void* buffer, size_t samples) {
+        slot = buffer;
+        samples_to_end = samples;
+        time_us = 0;
+    }
+
+    __attribute__((always_inline)) inline void Sent(const void* buffer, int64_t now) {
+        if (buffer == slot) {
+            time_us = now - int64_t(samples_to_end) * 125 / 2;
+            slot = nullptr;
+        }
+    }
+
+    bool Marked() const { return slot || time_us; }
+};
+
+WriteWatch next_write;  // The audio output task alone consumes requests.
+uint32_t active_ticket = 0;
+uint32_t cue_token = 0;
+DmaMark greeting_end, cue_first, cue_last, answer_first;
+}
+
+void Begin(uint32_t ticket) {
+    portENTER_CRITICAL(&tail_lock);
+    active_ticket = ticket;
+    greeting_end = {};
+    portEXIT_CRITICAL(&tail_lock);
+}
+
+void BeginCue(uint32_t token) {
+    portENTER_CRITICAL(&tail_lock);
+    cue_token = token;
+    cue_first = cue_last = answer_first = {};
+    portEXIT_CRITICAL(&tail_lock);
+}
+
+void WatchWrite(uint32_t ticket) {
+    next_write = {ticket, WriteKind::Greeting};
+}
+
+void WatchCueWrite(uint32_t token) {
+    next_write = {token, WriteKind::Cue};
+}
+
+void WatchAnswerWrite(uint32_t token) {
+    next_write = {token, WriteKind::Answer};
+}
+
+WriteWatch TakeWrite() {
+    const auto write = next_write;
+    next_write = {};
+    return write;
+}
+
+void RecordWrite(WriteWatch write, i2s_chan_handle_t channel,
+                 const std::vector<int16_t>& data) {
+    const auto& dma = channel->dma;
+    constexpr size_t stereo_sample_bytes = 2 * sizeof(int16_t);
+    if (!dma.curr_ptr || !dma.rw_pos || dma.rw_pos > dma.buf_size ||
+        dma.buf_size != 240 * stereo_sample_bytes || dma.rw_pos % stereo_sample_bytes)
+        return;
+    const auto* slot = dma.curr_ptr;
+    const auto tail = (dma.buf_size - dma.rw_pos) / stereo_sample_bytes;
+    size_t first = 0, end = data.size();
+    if (write.kind != WriteKind::Greeting) {
+        const auto audible = [](int16_t value) { return value >= 16 || value <= -16; };
+        first = std::find_if(data.begin(), data.end(), audible) - data.begin();
+        if (first == data.size()) return;
+        end = std::find_if(data.rbegin(), data.rend(), audible).base() - data.begin();
+    }
+    portENTER_CRITICAL(&tail_lock);
+    if (write.kind == WriteKind::Greeting && write.ticket == active_ticket) {
+        greeting_end.Mark(slot, tail);
+    } else if (write.ticket == cue_token) {
+        if (write.kind == WriteKind::Cue) {
+            if (!cue_first.Marked()) cue_first.Mark(slot, tail + data.size() - first);
+            cue_last.Mark(slot, tail + data.size() - end);
+        } else if (write.kind == WriteKind::Answer && !answer_first.Marked()) {
+            answer_first.Mark(slot, tail + data.size() - first);
+        }
+    }
+    portEXIT_CRITICAL(&tail_lock);
+}
+
+void IRAM_ATTR Sent(const void* buffer, int64_t now) {
+    portENTER_CRITICAL_ISR(&tail_lock);
+    greeting_end.Sent(buffer, now);
+    cue_first.Sent(buffer, now);
+    cue_last.Sent(buffer, now);
+    answer_first.Sent(buffer, now);
+    portEXIT_CRITICAL_ISR(&tail_lock);
+}
+
+int64_t CompletedUs(uint32_t ticket) {
+    portENTER_CRITICAL(&tail_lock);
+    const auto value = ticket == active_ticket ? greeting_end.time_us : 0;
+    portEXIT_CRITICAL(&tail_lock);
+    return value;
+}
+
+CuePlayback CueTimes(uint32_t token) {
+    portENTER_CRITICAL(&tail_lock);
+    const auto value = token == cue_token
+        ? CuePlayback{cue_first.time_us, cue_last.time_us, answer_first.time_us} : CuePlayback{};
+    portEXIT_CRITICAL(&tail_lock);
+    return value;
+}
+}
 
 namespace {
 constexpr const char* kTag = "EspVocatS31";
@@ -86,23 +221,20 @@ class S31AudioCodec : public Es8389AudioCodec {
     uint32_t input_nonzero_ = 0;
     uint64_t input_absolute_ = 0;
     int32_t input_peak_ = 0;
+    uint32_t input_clipped_ = 0;
     std::atomic<uint32_t> range_watch_ms_{0};
     int64_t last_output_log_ = 0;
     std::mutex capture_gain_mutex_;
-#if CONFIG_USE_CUSTOM_WAKE_WORD
-    S31PlaybackCaptureGain playback_capture_gain_{true};
-#else
-    S31PlaybackCaptureGain playback_capture_gain_{false};
-#endif
     int applied_capture_gain_ = -1000;
 
     void RefreshCaptureGainLocked() {
-        const int desired = playback_capture_gain_.GainAt(
-            static_cast<uint32_t>(esp_timer_get_time() / 1000), digital_input_gain_.load());
+        const int configured = digital_input_gain_.load();
+        const int desired = input_reference_ ? 0 : configured;
         if (input_enabled_ && applied_capture_gain_ != desired) {
             SetInputDigitalGain(desired);
             applied_capture_gain_ = desired;
         }
+        S31PlaybackCaptureGain::Get().Configure(input_gain(), configured, input_reference_);
     }
 
     void RefreshCaptureGain() {
@@ -110,14 +242,14 @@ class S31AudioCodec : public Es8389AudioCodec {
         RefreshCaptureGainLocked();
     }
 
-    void MarkPlayback() {
-        std::lock_guard<std::mutex> lock(capture_gain_mutex_);
-        playback_capture_gain_.PlaybackAt(static_cast<uint32_t>(esp_timer_get_time() / 1000));
-        RefreshCaptureGainLocked();
-    }
-
 public:
     using Es8389AudioCodec::Es8389AudioCodec;
+
+    void SetInputGain(float gain) override {
+        std::lock_guard<std::mutex> lock(capture_gain_mutex_);
+        Es8389AudioCodec::SetInputGain(gain);
+        RefreshCaptureGainLocked();
+    }
 
     bool StartAcousticProbe() {
         if (diagnostic_running_.exchange(true))
@@ -242,6 +374,12 @@ public:
             dma_reference_ready_ = tx == ESP_OK && rx == ESP_OK;
             input_reference_ = dma_reference_ready_.load();
         }
+        if (input_reference_) {
+            // Keep the ES8389 and the AEC echo path at a fixed gain. The
+            // speaking level is independent of the microphone headroom.
+            SetInputGain(S31PlaybackCaptureGain::kLinearPgaDb);
+            ESP_LOGW(kTag, "S31_LINEAR_CAPTURE pga_db=%.1f adc_db=0", input_gain());
+        }
         ESP_LOGI(kTag, "Software AEC reference: %s; physical ADC1/DAC slots unchanged",
                  input_reference_ ? "paired DMA" : "unavailable (raw capture)");
 #endif
@@ -262,7 +400,7 @@ public:
         std::lock_guard<std::mutex> lock(capture_gain_mutex_);
         applied_capture_gain_ = -1000;
         if (!enable)
-            playback_capture_gain_.Reset();
+            S31PlaybackCaptureGain::Get().ResetPlayback();
         RefreshCaptureGainLocked();
 #if CONFIG_USE_DEVICE_AEC
         if (enable && !was_enabled && dma_reference_ready_)
@@ -297,7 +435,6 @@ public:
     }
 
     bool InputData(std::vector<int16_t>& data) override {
-        RefreshCaptureGain();
 #if CONFIG_USE_DEVICE_AEC
         if (input_reference_) {
             const size_t count = data.size() / 2;
@@ -315,8 +452,9 @@ public:
             }
             const auto now = esp_timer_get_time();
             const uint32_t now_ms = now / 1000;
-            if (paired) S31WakePlaybackGain::Get().ObserveInput(data.data(), count, now_ms);
-            near_speech_.Feed(data.data(), count, paired, now_ms, capture_end);
+            const float scale = S31PlaybackCaptureGain::Get().GainAt(now_ms)
+                                / float(S31PlaybackCaptureGain::kUnity);
+            near_speech_.Feed(data.data(), count, paired, now_ms, capture_end, scale);
             const bool near = near_speech_.Recent(now_ms);
             near_ms_.store(near ? now_ms : 0);
             if (near) {
@@ -344,6 +482,7 @@ public:
             const int16_t sample = data[i];
             int32_t magnitude = sample < 0 ? -static_cast<int32_t>(sample) : sample;
             input_peak_ = std::max(input_peak_, magnitude);
+            input_clipped_ += magnitude >= 32760;
             input_absolute_ += magnitude;
             input_nonzero_ += sample != 0;
         }
@@ -356,13 +495,15 @@ public:
                      input_samples_, input_peak_, input_absolute_ / input_samples_, input_nonzero_);
             const uint32_t until = range_watch_ms_.load();
             if (until && static_cast<int32_t>(until - static_cast<uint32_t>(now / 1000)) > 0)
-                ESP_LOGW(kTag, "S31_RANGE_LEVEL peak=%ld mean_abs=%lu samples=%lu",
+                ESP_LOGW(kTag, "S31_RANGE_LEVEL peak=%ld mean_abs=%lu samples=%lu clipped=%lu",
                          long(input_peak_), static_cast<unsigned long>(input_absolute_ / input_samples_),
-                         static_cast<unsigned long>(input_samples_));
+                         static_cast<unsigned long>(input_samples_),
+                         static_cast<unsigned long>(input_clipped_));
             last_input_log_ = now;
             input_samples_ = input_nonzero_ = 0;
             input_absolute_ = 0;
             input_peak_ = 0;
+        input_clipped_ = 0;
 #if CONFIG_USE_DEVICE_AEC
             if (input_reference_) {
                 const auto stats = duplex_reference_.TakeStatistics();
@@ -380,10 +521,11 @@ public:
     void OutputData(std::vector<int16_t>& data) override { OutputDataVerified(data); }
 
     bool OutputDataVerified(std::vector<int16_t>& data) override {
+        const auto dma_mark = S31ColdGreetingDma::TakeWrite();
         const bool playing = !data.empty() && output_enabled_;
-        if (playing)
-            MarkPlayback();
         int64_t now = esp_timer_get_time();
+        if (playing && output_volume_ > 0)
+            S31PlaybackCaptureGain::Get().PlaybackAt(uint32_t(now / 1000));
         if (now - last_output_log_ >= 1000000) {
             int32_t peak = 0;
             for (int16_t sample : data) {
@@ -394,9 +536,12 @@ public:
             last_output_log_ = now;
         }
         const int written = Write(data.data(), data.size());
-        if (playing)
-            MarkPlayback();
-        return playing && written == static_cast<int>(data.size()) && output_volume_ > 0;
+        const bool audible = playing && written == static_cast<int>(data.size()) && output_volume_ > 0;
+        if (audible && dma_mark.ticket)
+            S31ColdGreetingDma::RecordWrite(dma_mark, tx_handle_, data);
+        if (audible)
+            S31PlaybackCaptureGain::Get().PlaybackAt(uint32_t(esp_timer_get_time() / 1000));
+        return audible;
     }
 };
 
@@ -410,6 +555,7 @@ bool IRAM_ATTR S31AudioCodec::PlaybackSent(i2s_chan_handle_t, i2s_event_data_t* 
         return false;
     // The established S31 output format is two identical 16-bit channels.
     const auto sent_at = esp_timer_get_time();
+    S31ColdGreetingDma::Sent(event->dma_buf, sent_at);
     const auto* stereo = static_cast<const int16_t*>(event->dma_buf);
     const size_t count = event->size / 4;
     s31_greeting_timing.Sent(stereo, count, static_cast<uint32_t>(sent_at));
@@ -517,6 +663,14 @@ class EspVocatS31 : public WifiBoard {
                 }
             });
         });
+        boot_button_.OnDoubleClick([this]() {
+            Application::GetInstance().Schedule([this]() {
+                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle && !tone_running_.load()) {
+                    TouchScreen();
+                    display_->ToggleIdleClock();
+                }
+            });
+        });
         boot_button_.OnLongPress([this]() {
             boot_config_press_ = true;
             ESP_LOGW(kTag, "Provisioning BOOT held");
@@ -580,6 +734,13 @@ class EspVocatS31 : public WifiBoard {
         Application::GetInstance().Schedule([this, command]() {
             auto& app = Application::GetInstance();
             auto* codec = static_cast<S31AudioCodec*>(GetAudioCodec());
+            if (command == "clock") {
+                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle && !tone_running_.load()) {
+                    TouchScreen();
+                    display_->ToggleIdleClock();
+                }
+                return;
+            }
             if (command == "range-status") {
                 ESP_LOGW(kTag, "S31_RANGE_STATUS timeout_s=%d elapsed_ms=%lu asleep=%d state=%d",
                          DISPLAY_IDLE_TIMEOUT_SECONDS, static_cast<unsigned long>(NowMs() - screen_activity_ms_.load()),
@@ -798,6 +959,8 @@ class EspVocatS31 : public WifiBoard {
                 long volume = std::strtol(start, &end, 10);
                 if (end != start && *end == '\0' && volume >= 0 && volume <= 100) {
                     codec->SetOutputVolume(static_cast<int>(volume));
+                    if (volume == 0)
+                        display_->SetEmotion("muted");
                     codec->LogDiagnostics();
                 } else {
                     ESP_LOGW(kTag, "Volume range 0..100");
@@ -1094,7 +1257,7 @@ public:
             AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT,
             AUDIO_I2S_GPIO_DIN, AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8389_ADDR, false, 1, 2);
         static const bool calibrated = []() {
-            codec.SetInputGain(24.5f);
+            codec.SetInputGain(S31PlaybackCaptureGain::kOriginalPgaDb);
             if (Settings("audio").GetInt("output_volume", -1) < 0)
                 codec.SetOutputVolume(35);
             return true;

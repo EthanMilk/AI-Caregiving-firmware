@@ -15,6 +15,7 @@ esp_err_t s31_display_init(void);
 // default.
 esp_err_t s31_display_init_with_backlight(bool enable_backlight);
 esp_err_t s31_display_play(size_t index);
+esp_err_t s31_display_play_mode(size_t index, bool repeat);
 esp_err_t s31_display_set_emotion(const char *emotion);
 // Pause animation and blank the panel; keep the shared LCD/SD rail powered.
 esp_err_t s31_display_set_power_save(bool on);

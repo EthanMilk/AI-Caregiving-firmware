@@ -1,0 +1,162 @@
+{
+  "schema": 1,
+  "bundleSha256": "d7e870cf77dbed4f0d9e751904ae97d69dd0cc0729de33d947e5b96a12d97bdc",
+  "length": 5579501,
+  "checksum": 35846,
+  "expressions": [
+    {
+      "name": "angry_20s",
+      "offset": 3481,
+      "size": 133207,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "asleep_215s",
+      "offset": 136690,
+      "size": 1728244,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "badminton_12",
+      "offset": 1864936,
+      "size": 155296,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "confident_08",
+      "offset": 2020234,
+      "size": 88496,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "cry_10s_10s",
+      "offset": 2108732,
+      "size": 243416,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "investigate_",
+      "offset": 2352150,
+      "size": 382530,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "laugh_05s_10",
+      "offset": 2734682,
+      "size": 194457,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "leisure_05s_",
+      "offset": 2929141,
+      "size": 170393,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "mock_05s",
+      "offset": 3099536,
+      "size": 58587,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "mute_05s",
+      "offset": 3158125,
+      "size": 79442,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "panic_05s_15",
+      "offset": 3237569,
+      "size": 142722,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "ponder_05s",
+      "offset": 3380293,
+      "size": 96851,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "question_05s",
+      "offset": 3477146,
+      "size": 67713,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "sad_05s15s",
+      "offset": 3544861,
+      "size": 163259,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "shocked_05s_",
+      "offset": 3708122,
+      "size": 184222,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "shy_20s_40s",
+      "offset": 3892346,
+      "size": 717402,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "sigh_20s_20s",
+      "offset": 4609750,
+      "size": 297312,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "smile_05s",
+      "offset": 4907064,
+      "size": 57809,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "smile_static",
+      "offset": 4964875,
+      "size": 42432,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "snigger_10s",
+      "offset": 5007309,
+      "size": 103608,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "yawn_20s",
+      "offset": 5110919,
+      "size": 249709,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "name": "yummy_20_s",
+      "offset": 5360630,
+      "size": 218903,
+      "x": 0,
+      "y": 0
+    }
+  ]
+}

@@ -39,10 +39,11 @@ public:
     void StopLearningAudio() override;
     bool SnapshotToJpeg(std::string& jpeg_data, int quality = 80) override;
     void VoiceReady();
+    bool VoiceRetryNotice();
     void VoiceRecognition(uint32_t turn, bool active);
     void VoiceCaption(const char* text, const char* sentence);
     void VoiceReplyNotice(const char* text, const std::string& sentence);
-    void VoiceFirstAudio(const std::string& sentence);
+    void ToggleIdleClock();
 
 protected:
     bool Lock(int timeout_ms = 0) override;
@@ -78,7 +79,6 @@ private:
     int preview_width_ = 0, preview_height_ = 0;
     bool screen_sleeping_ = false;
     uint32_t first_card_revision_ = 0;
-    std::string last_emotion_ = "neutral";
     std::string pet_name_ = "元仔";
     sparkbot::PetProgress pet_;
     bool pet_loaded_ = false;
@@ -91,17 +91,24 @@ private:
     uint32_t pet_first_revision_ = 0;
     unsigned pet_frame_count_ = 0;
     bool pet_display_confirmed_ = false;
-    enum VoicePhase { VoiceOff, VoiceConnecting, VoiceListening, VoiceWaiting, VoiceSpeaking };
+    enum VoicePhase { VoiceOff, VoiceConnecting, VoiceListening, VoiceWaiting, VoiceRetry };
     VoicePhase voice_phase_ = VoiceOff;
     lv_obj_t* voice_root_ = nullptr;
-    lv_obj_t* voice_marks_[3] = {};
     lv_obj_t* voice_caption_ = nullptr;
-    lv_timer_t* voice_timer_ = nullptr;
     uint32_t voice_start_ = 0, voice_turn_ = 0;
     std::string voice_sentence_;
+    uint32_t expression_requested_at_ = 0;
+    uint32_t clock_updated_at_ = 0;
+    uint8_t shown_expression_ = 0;
+    uint8_t pending_expression_ = 0;
+    uint8_t last_audio_source_ = 0;
+    bool foreground_frame_ = false;
+    bool clock_requested_ = false;
     bool HasForegroundPage() const;
     void SetVoicePhaseLocked(VoicePhase phase, const char* caption = "");
     void UpdateVoiceLocked();
+    void UpdateIdleClockLocked();
+    void RequestExpressionLocked(uint8_t expression);
     static void Flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels);
     void ClearLocked();
     bool RenderChatMessage(const char* role, const char* content, bool startup_wake_hint);

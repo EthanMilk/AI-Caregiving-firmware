@@ -218,6 +218,10 @@ const char *s31_display_expression_name(size_t index) {
 }
 
 esp_err_t s31_display_play(size_t index) {
+  return s31_display_play_mode(index, true);
+}
+
+esp_err_t s31_display_play_mode(size_t index, bool repeat) {
   if (!animation || index >= s31_display_expression_count()) {
     return ESP_ERR_INVALID_ARG;
   }
@@ -230,7 +234,7 @@ esp_err_t s31_display_play(size_t index) {
     gfx_obj_set_size(animation, S31_LCD_WIDTH, S31_LCD_HEIGHT);
     gfx_obj_set_pos(animation, item->x, item->y);
     gfx_anim_set_auto_mirror(animation, false);
-    result = gfx_anim_set_segment(animation, 0, UINT32_MAX, 25, true);
+    result = gfx_anim_set_segment(animation, 0, UINT32_MAX, 25, repeat);
   }
   if (result == ESP_OK && !power_save && !learning_active) {
     result = gfx_anim_start(animation);

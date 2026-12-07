@@ -8,8 +8,11 @@
 #include <algorithm>
 #include <cstring>
 #include <ctime>
+#include <iterator>
+#include <string_view>
 #include "../esp-sparkbot/pet_assets.h"
 #include "application.h"
+#include "audio/s31_playback_face.h"
 #include "backlight.h"
 #include "board.h"
 #include "jpg/image_to_jpeg.h"
@@ -26,6 +29,86 @@ namespace {
 std::string wake_identity_name;
 constexpr const char* kTag = "S31Learning";
 std::string first_setup_name;
+
+constexpr uint8_t kListening = 6;
+constexpr uint8_t kSpeaking = 18;
+constexpr uint8_t kStandby = 19;
+constexpr uint32_t kExpressionMs = 1800;
+constexpr uint32_t kExpressionWaitMs = 30000;
+
+struct Expression {
+    std::string_view asset;
+    std::string_view action;
+    std::string_view label;
+};
+
+// Numbered in the same order as the board's built-in expression pack.
+constexpr Expression kExpressions[] = {
+    {"angry_20s", "angry", "生气"}, {"asleep_215s", "sleepy", "睡着"},
+    {"badminton_12", "badminton", "打羽毛球"}, {"confident_08", "confident", "自信"},
+    {"cry_10s_10s", "crying", "哭泣"}, {"investigate_", "", "观察"},
+    {"laugh_05s_10", "laughing", "大笑"}, {"leisure_05s_", "relaxed", "悠闲"},
+    {"mock_05s", "mocking", "调侃"}, {"mute_05s", "muted", "静音"},
+    {"panic_05s_15", "panic", "慌张"}, {"ponder_05s", "", "思考"},
+    {"question_05s", "confused", "疑惑"}, {"sad_05s15s", "sad", "伤心"},
+    {"shocked_05s_", "surprised", "惊讶"}, {"shy_20s_40s", "embarrassed", "害羞"},
+    {"sigh_20s_20s", "sigh", "叹气"}, {"smile_05s", "", "默认微笑"},
+    {"smile_static", "", "圆眼眨眼"}, {"snigger_10s", "funny", "偷笑"},
+    {"yawn_20s", "yawn", "打哈欠"}, {"yummy_20_s", "delicious", "好吃"},
+};
+static_assert(std::size(kExpressions) == 22);
+
+uint8_t ExpressionForAction(std::string_view action) {
+    if (action.empty() || action == "neutral" || action == "thinking")
+        return 0;
+    if (action == "shocked")
+        return 15;
+    for (size_t i = 0; i < std::size(kExpressions); ++i) {
+        const auto& expression = kExpressions[i];
+        if (!expression.action.empty() && (action == expression.action || action == expression.asset))
+            return i + 1;
+    }
+    return 0;
+}
+
+uint8_t ExpressionForRequest(std::string_view text) {
+    for (auto end : {"。", "！", "？", ".", "!", "?"}) {
+        if (text.ends_with(end)) {
+            text.remove_suffix(std::strlen(end));
+            break;
+        }
+    }
+    if (text == "晚安" || text == "休息吧")
+        return 2;
+    if (text == "我困了")
+        return 21;
+
+    for (auto start : {"给我演示", "给我展示", "演示一下", "展示一下", "演示", "展示"}) {
+        if (!text.starts_with(start))
+            continue;
+        text.remove_prefix(std::strlen(start));
+        constexpr std::string_view suffix = "的表情";
+        if (text.ends_with(suffix))
+            text.remove_suffix(suffix.size());
+        else if (text.ends_with("表情"))
+            text.remove_suffix(std::strlen("表情"));
+        for (size_t i = 0; i < std::size(kExpressions); ++i) {
+            if (text == kExpressions[i].label)
+                return i + 1;
+        }
+        break;
+    }
+    return 0;
+}
+
+bool PlayExpression(uint8_t number, bool repeat) {
+    const auto asset = kExpressions[number - 1].asset;
+    for (size_t i = 0; i < s31_display_expression_count(); ++i) {
+        if (const char* name = s31_display_expression_name(i); name && asset == name)
+            return s31_display_play_mode(i, repeat) == ESP_OK;
+    }
+    return false;
+}
 }
 
 S31LearningDisplay::S31LearningDisplay() : LcdDisplay(nullptr, nullptr, 360, 360) {
@@ -36,7 +119,6 @@ S31LearningDisplay::S31LearningDisplay() : LcdDisplay(nullptr, nullptr, 360, 360
     port.task_priority = 1;
     ESP_ERROR_CHECK(lvgl_port_init(&port));
     SetupUI();
-    ESP_ERROR_CHECK(s31_display_set_emotion("neutral"));
 }
 
 bool S31LearningDisplay::Lock(int timeout_ms) { return lvgl_port_lock(timeout_ms); }
@@ -76,6 +158,9 @@ void S31LearningDisplay::SetupUI() {
     wake_identity_name = S31WakeIdentity::Load().name;
     lv_label_set_text(status_label_, !wake_identity_name.empty() ? wake_identity_name.c_str() :
         (S31FirstSetup::ValidName(first_setup_name) ? first_setup_name.c_str() : pet_name_.c_str()));
+    lv_timer_create([](lv_timer_t* timer) {
+        static_cast<S31LearningDisplay*>(lv_timer_get_user_data(timer))->UpdateVoiceLocked();
+    }, 25, this);
     expiry_timer_ = lv_timer_create(
         [](lv_timer_t* timer) {
             auto* self = static_cast<S31LearningDisplay*>(lv_timer_get_user_data(timer));
@@ -99,15 +184,17 @@ void S31LearningDisplay::Flush(lv_display_t* display, const lv_area_t* area, uin
             std::memcpy(self->frame_ + y * kUiSize + area->x1, pixels + (y - area->y1) * width * 2,
                         width * 2);
         }
-        if (lv_display_flush_is_last(display) &&
-            (self->learning_.active() || self->camera_preview_ || self->pet_root_ ||
-             self->system_root_ || self->idle_clock_root_ ||
+        if (!self->screen_sleeping_ && lv_display_flush_is_last(display) &&
+            (self->HasForegroundPage() ||
              (self->voice_root_ && !lv_obj_has_flag(self->voice_root_, LV_OBJ_FLAG_HIDDEN)))) {
             esp_err_t result = s31_display_submit_learning(self->frame_, kUiSize, kUiSize);
             if (result != ESP_OK)
                 ESP_LOGE(kTag, "Learning LCD frame rejected: %s", esp_err_to_name(result));
-            else if (self->pet_root_)
-                ++self->pet_frame_count_;
+            else {
+                self->foreground_frame_ = true;
+                if (self->pet_root_)
+                    ++self->pet_frame_count_;
+            }
         }
     }
     lv_display_flush_ready(display);
@@ -128,11 +215,18 @@ bool S31LearningDisplay::SetEmotion(const char* emotion) {
     if (!emotion)
         return false;
     DisplayLockGuard lock(this);
-    if (last_emotion_ == emotion)
-        return true;
-    last_emotion_ = emotion;
-    return voice_phase_ != VoiceOff || HasForegroundPage() ||
-           s31_display_set_emotion(emotion) == ESP_OK;
+    if (!lock)
+        return false;
+    RequestExpressionLocked(ExpressionForAction(emotion));
+    return true;
+}
+
+void S31LearningDisplay::RequestExpressionLocked(uint8_t expression) {
+    if (!expression || expression == kListening || expression == kSpeaking ||
+        expression == kStandby || expression == pending_expression_)
+        return;
+    pending_expression_ = expression;
+    expression_requested_at_ = lv_tick_get();
 }
 
 bool S31LearningDisplay::HasForegroundPage() const {
@@ -151,15 +245,11 @@ void S31LearningDisplay::SetVoicePhaseLocked(VoicePhase phase, const char* capti
     if (phase == VoiceOff) {
         voice_turn_ = 0;
         voice_sentence_.clear();
-        if (!voice_root_)
-            return;
-        lv_timer_pause(voice_timer_);
-        lv_obj_add_flag(voice_root_, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text(voice_caption_, "");
-        if (!HasForegroundPage()) {
-            lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
-            s31_display_clear_learning();
-            s31_display_set_emotion(last_emotion_.c_str());
+    }
+    if (!caption || !*caption) {
+        if (voice_root_) {
+            lv_label_set_text(voice_caption_, "");
+            lv_obj_add_flag(voice_root_, LV_OBJ_FLAG_HIDDEN);
         }
         return;
     }
@@ -167,65 +257,80 @@ void S31LearningDisplay::SetVoicePhaseLocked(VoicePhase phase, const char* capti
         voice_root_ = lv_obj_create(lv_display_get_screen_active(display_));
         lv_obj_remove_style_all(voice_root_);
         lv_obj_set_size(voice_root_, kUiSize, kUiSize);
-        lv_obj_remove_flag(voice_root_, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_style_bg_color(voice_root_, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(voice_root_, LV_OPA_COVER, 0);
-        lv_obj_move_to_index(voice_root_, 0);
-        const auto mark_color = lv_color_make(247, 247, 247);
-        for (auto& mark : voice_marks_) {
-            mark = lv_obj_create(voice_root_);
-            lv_obj_remove_style_all(mark);
-            lv_obj_remove_flag(mark, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_set_style_bg_color(mark, mark_color, 0);
-            lv_obj_set_style_bg_opa(mark, LV_OPA_COVER, 0);
-            lv_obj_set_style_radius(mark, LV_RADIUS_CIRCLE, 0);
-        }
+        lv_obj_remove_flag(voice_root_, LV_OBJ_FLAG_SCROLLABLE);
         voice_caption_ = lv_label_create(voice_root_);
-        lv_obj_set_size(voice_caption_, 240, 61);
-        lv_obj_set_pos(voice_caption_, 60, 249);
+        lv_obj_set_width(voice_caption_, 240);
         lv_obj_set_style_text_color(voice_caption_, lv_color_white(), 0);
         lv_obj_set_style_text_align(voice_caption_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_label_set_long_mode(voice_caption_, LV_LABEL_LONG_DOT);
-        voice_timer_ = lv_timer_create([](lv_timer_t* timer) {
-            static_cast<S31LearningDisplay*>(lv_timer_get_user_data(timer))->UpdateVoiceLocked();
-        }, 40, this);
+        lv_obj_center(voice_caption_);
     }
-    lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
-    if (caption)
-        lv_label_set_text(voice_caption_, caption);
-    lv_timer_resume(voice_timer_);
-    UpdateVoiceLocked();
+    lv_label_set_text(voice_caption_, caption);
 }
 
 void S31LearningDisplay::UpdateVoiceLocked() {
-    if (HasForegroundPage() || screen_sleeping_) {
-        lv_obj_add_flag(voice_root_, LV_OBJ_FLAG_HIDDEN);
+    if (screen_sleeping_)
         return;
+    const auto device = Application::GetInstance().GetDeviceState();
+    const auto audio = S31PlaybackFace::Current();
+    const bool speaking = audio != S31PlaybackFace::Source::Silent;
+    const auto audio_source = uint8_t(audio);
+    if (last_audio_source_ != audio_source) {
+        constexpr const char* sources[] = {"silent", "greeting", "cue", "answer"};
+        ESP_LOGW(kTag, "S31_FACE_AUDIO %s", sources[audio_source]);
+        last_audio_source_ = audio_source;
     }
-    lv_obj_remove_flag(voice_root_, LV_OBJ_FLAG_HIDDEN);
-    const uint32_t age = lv_tick_elaps(voice_start_);
-    if (voice_phase_ == VoiceWaiting && age >= 45000) {
+
+    if (clock_requested_ && (device != kDeviceStateIdle || speaking))
+        ClearIdleClockLocked();
+    if (clock_requested_ && !learning_.active() && !camera_preview_ && !pet_root_ && !system_root_) {
+        if (!idle_clock_root_ || lv_tick_elaps(clock_updated_at_) >= 1000) {
+            clock_updated_at_ = lv_tick_get();
+            UpdateIdleClockLocked();
+        }
+    }
+
+    if (voice_phase_ == VoiceWaiting && !speaking && lv_tick_elaps(voice_start_) >= 45000) {
         voice_sentence_.clear();
         SetVoicePhaseLocked(VoiceListening, "暂未收到回答");
+    } else if (voice_phase_ == VoiceRetry && (speaking || lv_tick_elaps(voice_start_) >= 3200)) {
+        SetVoicePhaseLocked(VoiceListening);
+    }
+    const bool foreground = HasForegroundPage();
+    const bool notice = !speaking && !foreground && voice_root_ && *lv_label_get_text(voice_caption_);
+    if (voice_root_ && notice == lv_obj_has_flag(voice_root_, LV_OBJ_FLAG_HIDDEN)) {
+        if (notice)
+            lv_obj_remove_flag(voice_root_, LV_OBJ_FLAG_HIDDEN);
+        else
+            lv_obj_add_flag(voice_root_, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (foreground || notice)
         return;
+
+    if (pending_expression_) {
+        const bool shown = shown_expression_ == pending_expression_;
+        const auto lifetime = shown ? kExpressionMs : kExpressionWaitMs;
+        if (lv_tick_elaps(expression_requested_at_) >= lifetime || (shown && speaking))
+            pending_expression_ = 0;
     }
-    for (int index = 0; index < 3; ++index) {
-        int x, y, width, height;
-        if (index < 2) {
-            x = 121 + 118 * index;
-            y = 138;
-            width = 66;
-            height = age % 3280 >= 3120 ? 11 : 70;
-        } else {
-            x = 180;
-            y = 181;
-            width = 26;
-            height = voice_phase_ == VoiceSpeaking ? 8 + (age / 160 % 3) * 3 : 6;
-        }
-        auto* mark = voice_marks_[index];
-        lv_obj_set_pos(mark, x - width / 2, y - height / 2);
-        lv_obj_set_size(mark, width, height);
+
+    const bool in_conversation = device == kDeviceStateListening || device == kDeviceStateSpeaking ||
+                                 device == kDeviceStateConnecting;
+    const bool special = !speaking && pending_expression_ &&
+                         voice_phase_ != VoiceWaiting && device != kDeviceStateSpeaking;
+    const uint8_t expression = speaking ? kSpeaking : special ? pending_expression_ :
+                               in_conversation ? kListening : kStandby;
+    if (expression != shown_expression_) {
+        if (!PlayExpression(expression, !special))
+            return;
+        shown_expression_ = expression;
+        if (special)
+            expression_requested_at_ = lv_tick_get();
+        ESP_LOGW(kTag, "S31_FACE_SHOW id=%02u", unsigned(expression));
     }
+    if (foreground_frame_ && s31_display_clear_learning() == ESP_OK)
+        foreground_frame_ = false;
 }
 
 void S31LearningDisplay::VoiceReady() {
@@ -233,7 +338,17 @@ void S31LearningDisplay::VoiceReady() {
     if (!lock || voice_phase_ == VoiceListening)
         return;
     voice_sentence_.clear();
-    SetVoicePhaseLocked(VoiceListening, "我在听");
+    SetVoicePhaseLocked(VoiceListening);
+}
+
+bool S31LearningDisplay::VoiceRetryNotice() {
+    DisplayLockGuard lock(this);
+    if (!lock || screen_sleeping_ || HasForegroundPage() ||
+        Application::GetInstance().GetDeviceState() != kDeviceStateListening)
+        return false;
+    voice_sentence_.clear();
+    SetVoicePhaseLocked(VoiceRetry, "刚才没听清，\n请再说一遍。");
+    return true;
 }
 
 void S31LearningDisplay::VoiceRecognition(uint32_t turn, bool active) {
@@ -241,21 +356,25 @@ void S31LearningDisplay::VoiceRecognition(uint32_t turn, bool active) {
     if (!lock || !voice_sentence_.empty())
         return;
     if (active && turn > voice_turn_ &&
-        (voice_phase_ == VoiceListening || voice_phase_ == VoiceWaiting)) {
+        (voice_phase_ == VoiceListening || voice_phase_ == VoiceWaiting || voice_phase_ == VoiceRetry)) {
         voice_turn_ = turn;
-        SetVoicePhaseLocked(VoiceWaiting, "我在听");
+        SetVoicePhaseLocked(VoiceWaiting);
     } else if (!active && turn == voice_turn_ && voice_phase_ == VoiceWaiting) {
-        SetVoicePhaseLocked(VoiceListening, "我在听");
+        SetVoicePhaseLocked(VoiceListening);
     }
 }
 
-void S31LearningDisplay::VoiceCaption(const char*, const char* sentence) {
+void S31LearningDisplay::VoiceCaption(const char* text, const char* sentence) {
     DisplayLockGuard lock(this);
     if (!lock || voice_phase_ == VoiceOff || HasForegroundPage() || !*sentence)
         return;
+    if (voice_sentence_ != sentence)
+        pending_expression_ = 0;
     voice_sentence_ = sentence;
+    if (text)
+        RequestExpressionLocked(ExpressionForRequest(text));
     if (voice_phase_ != VoiceWaiting)
-        SetVoicePhaseLocked(VoiceWaiting, "我在听");
+        SetVoicePhaseLocked(VoiceWaiting);
 }
 
 void S31LearningDisplay::VoiceReplyNotice(const char* text, const std::string& sentence) {
@@ -264,45 +383,46 @@ void S31LearningDisplay::VoiceReplyNotice(const char* text, const std::string& s
         voice_sentence_.empty() || sentence != voice_sentence_ || !*text)
         return;
     voice_sentence_.clear();
-    SetVoicePhaseLocked(VoiceListening, text);
+    const std::string_view notice(text);
+    if (notice.find("没听清") != std::string_view::npos ||
+        notice.find("再说一遍") != std::string_view::npos) {
+        RequestExpressionLocked(13);
+        SetVoicePhaseLocked(VoiceListening);
+    } else {
+        SetVoicePhaseLocked(VoiceListening, text);
+    }
 }
 
-void S31LearningDisplay::VoiceFirstAudio(const std::string& sentence) {
+void S31LearningDisplay::ToggleIdleClock() {
     DisplayLockGuard lock(this);
-    if (!lock || voice_phase_ == VoiceOff || voice_phase_ == VoiceSpeaking ||
-        (!voice_sentence_.empty() && sentence != voice_sentence_))
+    if (!lock || Application::GetInstance().GetDeviceState() != kDeviceStateIdle ||
+        learning_.active() || camera_preview_ || pet_root_ || system_root_)
         return;
-    SetVoicePhaseLocked(VoiceSpeaking, "");
+    if (clock_requested_)
+        ClearIdleClockLocked();
+    else
+        clock_requested_ = true;
 }
 
 void S31LearningDisplay::ClearIdleClockLocked() {
+    clock_requested_ = false;
     if (!idle_clock_root_)
         return;
     lv_obj_delete(idle_clock_root_);
     idle_clock_root_ = idle_clock_time_ = idle_clock_date_ = idle_clock_name_ = nullptr;
     idle_clock_value_.clear();
     idle_clock_revision_ = 0;
-    if (!learning_.active() && !camera_preview_ && !pet_root_ && !system_root_) {
-        s31_display_clear_learning();
-        s31_display_set_emotion(last_emotion_.c_str());
-    }
+    ESP_LOGW(kTag, "S31_IDLE_CLOCK visible=0");
 }
 
-void S31LearningDisplay::UpdateStatusBar(bool update_all) {
+void S31LearningDisplay::UpdateStatusBar(bool) {
     DisplayLockGuard lock(this);
-    if (!lock)
-        return;
-    if (system_root_ && lv_obj_has_flag(system_root_, LV_OBJ_FLAG_USER_1) &&
-        WifiManager::GetInstance().IsConnected()) {
+    if (lock && system_root_ && lv_obj_has_flag(system_root_, LV_OBJ_FLAG_USER_1) &&
+        WifiManager::GetInstance().IsConnected())
         ClearSystemLocked();
-    }
-    // Clock rendering is passive: it never wakes the board or extends its idle
-    // timer. Conversation, learning, enrollment and camera pages keep priority.
-    if (screen_sleeping_ || Application::GetInstance().GetDeviceState() != kDeviceStateIdle ||
-        learning_.active() || camera_preview_ || pet_root_ || system_root_) {
-        ClearIdleClockLocked();
-        return;
-    }
+}
+
+void S31LearningDisplay::UpdateIdleClockLocked() {
     const auto now = std::time(nullptr);
     std::tm local{};
     const bool synchronized = localtime_r(&now, &local) && local.tm_year >= 124;
@@ -320,7 +440,7 @@ void S31LearningDisplay::UpdateStatusBar(bool update_all) {
             (S31FirstSetup::ValidName(first_setup_name) ? first_setup_name : pet_name_))
         : "时间待同步";
     const auto value = std::string(clock) + date + name;
-    if (!update_all && idle_clock_root_ && idle_clock_value_ == value)
+    if (idle_clock_root_ && idle_clock_value_ == value)
         return;
     if (!idle_clock_root_) {
         idle_clock_root_ = lv_obj_create(content_);
@@ -340,6 +460,7 @@ void S31LearningDisplay::UpdateStatusBar(bool update_all) {
         idle_clock_date_ = label(105);
         idle_clock_name_ = label(160);
         lv_label_set_long_mode(idle_clock_name_, LV_LABEL_LONG_DOT);
+        ESP_LOGW(kTag, "S31_IDLE_CLOCK visible=1");
     }
     lv_label_set_text(idle_clock_time_, clock);
     lv_label_set_text(idle_clock_date_, date);
@@ -465,10 +586,6 @@ void S31LearningDisplay::ClearSystemLocked() {
     system_root_ = system_title_ = nullptr;
     system_revision_ = 0;
     lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
-    if (!learning_.active() && !camera_preview_ && !pet_root_) {
-        s31_display_clear_learning();
-        s31_display_set_emotion(last_emotion_.c_str());
-    }
 }
 
 void S31LearningDisplay::ShowSystemLocked(const char* content, SystemPage page) {
@@ -621,6 +738,10 @@ void S31LearningDisplay::SetPowerSaveMode(bool on) {
     DisplayLockGuard lock(this);
     if (on)
         CancelPetLocked();
+    if (on) {
+        ClearIdleClockLocked();
+        pending_expression_ = 0;
+    }
     ESP_ERROR_CHECK(s31_display_set_power_save(on));
     screen_sleeping_ = on;
     if (auto* light = Board::GetInstance().GetBacklight()) {
@@ -658,8 +779,6 @@ void S31LearningDisplay::ClearLocked() {
     lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
     education_active_ = false;
     first_card_revision_ = 0;
-    s31_display_clear_learning();
-    s31_display_set_emotion(last_emotion_.c_str());
 }
 bool S31LearningDisplay::ClearLearningCard() {
     DisplayLockGuard lock(this);
@@ -869,8 +988,6 @@ void S31LearningDisplay::ClearPreviewLocked() {
         lv_refr_now(display_);
     } else {
         lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
-        s31_display_clear_learning();
-        s31_display_set_emotion(last_emotion_.c_str());
     }
 }
 
@@ -976,8 +1093,6 @@ void S31LearningDisplay::ClearPetLocked() {
         first_card_revision_ = s31_display_learning_revision();
     } else {
         lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
-        s31_display_clear_learning();
-        s31_display_set_emotion(last_emotion_.c_str());
     }
 }
 
@@ -1105,6 +1220,7 @@ void S31LearningDisplay::TickPetLocked() {
         if (pet_frame_count_ >= 2 && s31_display_has_presented(pet_first_revision_) &&
             s31_display_has_presented(s31_display_learning_revision())) {
             pet_display_confirmed_ = true;
+            RequestExpressionLocked(22);
             pet_.Tick(lv_tick_get(), sparkbot::pet_assets::duration_ms + 120);
             PersistPetReceipt();
             ClearPetLocked();

@@ -190,17 +190,22 @@ public:
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
     void ArmWakeGreeting();
     void PlayPendingWakeGreeting();
+    bool TakeColdGreetingEnd(uint32_t& ticket, uint32_t& playback_end_sample, int& clip);
     void SaveWakeGreetingAtIdle();
     bool CanRetryProfileWake(uint32_t token);
     bool WakeGreetingInProgress();
+    bool AcceptLocalWake();
+    bool IsOpeningWakeRepeat();
     bool BeginListeningWakeGreeting(uint32_t ticket, uint32_t& capture_before);
     bool TakeListeningWakeGreeting(uint32_t ticket, bool& played, int64_t& first_audio_ms);
     bool TakeListeningWakeGreeting(uint32_t ticket, bool& played, int64_t& first_audio_ms,
                                    uint32_t& playback_end_sample);
     void CancelListeningWakeGreeting(uint32_t ticket);
     bool PlayQuestionCue(uint32_t speech_end, const std::string& sentence,
-                         uint32_t expected_audio_ms, uint32_t revision);
+                         uint32_t expected_audio_ms, uint32_t revision, uint32_t fit_ms = 0);
     void CancelQuestionCue(const std::string& sentence = {});
+    bool TakeQuestionCueDma(uint32_t& sample, int& clip, int& cue_first_ms,
+                           int& cue_end_ms, int& answer_first_ms, int& gap_ms);
     bool TakeQuestionCueWrite(bool ended, uint32_t& speech_end, std::string& sentence, int& clip,
                               int& elapsed_ms, const char*& reason, uint32_t& revision, int& answer_ready_ms);
     struct OwnerPauseEvent {
@@ -218,7 +223,9 @@ public:
     void EnableNamedWakeCut(bool enabled);
     void EnableStreamWake(bool enabled);
     void EnableRepeatWake(bool enabled);
-    bool HandleStreamWake(const std::string& session, const std::string& sentence, uint32_t sample, uint32_t parent);
+    bool HandleStreamWake(const std::string& session, const std::string& sentence, uint32_t sample,
+                          uint32_t parent, uint32_t matched_sample);
+    bool SuppressPeerWakeDuplicate();
     void NamedWakeStopAcknowledged(const std::string& sentence);
     void EnableOwnerPause(bool enabled, bool wake_flow = false);
     bool HandleOwnerWakeDuringPlayback(bool speaking);
@@ -348,6 +355,7 @@ private:
     bool MarkPlaybackDrainedLocked();
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
     bool PlayPendingWakeGreetingLocked();
+    bool IsOpeningWakeRepeatLocked(int64_t detected, bool local_detection) const;
     bool WriteQuestionCueSliceLocked(std::unique_lock<std::mutex>& lock, std::vector<int16_t>& pcm);
     void StartInterruptGreetingLocked();
     bool HandleOwnerWakeLocked(bool speaking, int64_t detected, uint32_t detected_sample);

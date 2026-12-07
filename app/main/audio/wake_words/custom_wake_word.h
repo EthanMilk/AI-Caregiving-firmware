@@ -32,6 +32,7 @@ public:
     bool Initialize(AudioCodec* codec, srmodel_list_t* models_list) override;
     void Feed(const std::vector<int16_t>& data);
     void FeedMono(const int16_t* data, size_t samples);
+    size_t FeedMono(const int16_t* data, size_t samples, bool standby);
     void OnWakeWordDetected(std::function<void(const std::string& wake_word)> callback);
     void Start();
     void Stop();
@@ -40,6 +41,8 @@ public:
     bool GetWakeWordOpus(std::vector<uint8_t>& opus);
     const std::string& GetLastDetectedWakeWord() const { return last_detected_wake_word_; }
     std::vector<std::string> GetWakeWords() const override;
+    bool ApplyWakeIdentity(const std::string& name, const std::string& pinyin,
+                           const std::function<bool()>& commit);
 
 private:
     struct Command {
@@ -80,7 +83,7 @@ private:
     uint32_t window_restarts_ = 0;
     uint32_t detector_timeouts_ = 0;
     int64_t detector_max_inference_us_ = 0;
-    std::mutex input_buffer_mutex_;
+    mutable std::mutex input_buffer_mutex_;
 
     TaskHandle_t wake_word_encode_task_ = nullptr;
     StaticTask_t* wake_word_encode_task_buffer_ = nullptr;
@@ -90,7 +93,7 @@ private:
     std::mutex wake_word_mutex_;
     std::condition_variable wake_word_cv_;
 
-    void FeedSamples(const int16_t* data, size_t samples, bool mono);
+    size_t FeedSamples(const int16_t* data, size_t samples, bool mono, bool standby = false);
     bool ParseWakenetModelConfig();
 };
 

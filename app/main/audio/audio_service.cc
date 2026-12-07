@@ -1,15 +1,23 @@
 #include "audio_service.h"
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+#include "s31_playback_flow.h"
+#include "s31_wake_evidence.h"
+#include "s31_greeting_handoff.h"
+#endif
 #include <esp_log.h>
 #include <algorithm>
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
 #include "s31_local_barge.h"
 #include "s31_capture_queue.h"
 #include "s31_greeting_timing.h"
+#include "s31_cold_greeting_dma.h"
+#include "s31_playback_face.h"
 #include "s31_tx_drain.h"
 #include "s31_wake_prompt_audio.h"
 #include "s31_question_cues.h"
+#include "s31_question_cue_decoder.h"
 #include "s31_wake_prefix.h"
-#include "s31_wake_playback_gain.h"
+#include "s31_near_voice.h"
 #include "settings.h"
 #include <esp_random.h>
 #include <deque>
@@ -17,6 +25,19 @@
 S31GreetingTiming s31_greeting_timing;
 
 namespace {
+// The S31 has six 15 ms TX descriptors. Keep the face through the hardware
+// tail, and bound the hold if the TX clock stops. Only the output task writes.
+constexpr uint32_t kFaceTimeMask = (1u << 30) - 1;
+constexpr uint32_t kFaceTailLimitMs = 135;
+std::atomic<uint32_t> face_write{0};
+std::atomic<uint32_t> face_tx_completed{0};
+
+void MarkVoiceWrite(S31PlaybackFace::Source source) {
+    const auto now = uint32_t(esp_timer_get_time() / 1000) & kFaceTimeMask;
+    face_tx_completed.store(S31TxDrain::Completed(), std::memory_order_relaxed);
+    face_write.store((uint32_t(source) << 30) | now, std::memory_order_release);
+}
+
 S31CaptureQueue pending_pcm;
 S31CaptureQueue encoded_mic;
 S31WakePrefix wake_prefix;
@@ -30,7 +51,8 @@ constexpr size_t kGreetingDmaSamples = 240;
 constexpr int64_t kLegacyQuestionCueDelayUs = 1000000;
 constexpr int64_t kQuestionCueMaxAgeUs = 6000000;
 constexpr int64_t kQuestionCueMinimumRoomUs = 620000;
-constexpr int64_t kQuestionCueHandoffSlackUs = 50000;
+constexpr int64_t kQuestionCueHandoffSlackUs = 25000;
+constexpr unsigned kQuestionCueDmaSamples = 2 * kGreetingDmaSamples;
 constexpr unsigned kPhraseCount = 5;
 constexpr unsigned kAllPhrases = (1u << kPhraseCount) - 1u;
 static_assert(sizeof(WakePromptAudio::kClips) / sizeof(WakePromptAudio::kClips[0]) == kPhraseCount);
@@ -58,12 +80,19 @@ int NextPhrase(unsigned& remaining, int previous, unsigned eligible = kAllPhrase
 struct WakeGreeting {
     int last = -1;
     unsigned remaining = 0;
+    unsigned selected_remaining = 0;
+    bool first_write_pending = false;
     bool save_pending = false;
+    bool opening_played = false;
     int active = -1;
     size_t offset = 0;
     int64_t detected_us = 0;
     int64_t latest_detection_us = 0;
+    int64_t admitted_local_detection_us = 0;
     uint32_t latest_detection_sample = 0;
+    uint32_t capture_open = 0;
+    uint32_t capture_played_through = 0;
+    bool playback_end_known = false;
     int64_t first_write_us = 0;
     int64_t previous_write_us = 0;
     int64_t max_write_gap_us = 0;
@@ -79,6 +108,16 @@ struct WakeGreeting {
 };
 WakeGreeting greeting;
 
+struct ColdGreetingEnd {
+    uint32_t ticket = 0;
+    uint32_t sample = 0;
+    int clip = -1;
+    int64_t detection_us = 0;
+    bool write_in_flight = false;
+    bool ready = false;
+};
+ColdGreetingEnd cold_greeting_end;
+
 struct InterruptGreeting {
     uint32_t ticket = 0;
     int64_t detection_us = 0;
@@ -86,6 +125,7 @@ struct InterruptGreeting {
     bool stop_acknowledged = false;
 };
 InterruptGreeting interrupt_greeting;
+bool greeting_handoff_answer = false;
 
 // Protected by the same queue mutex as the existing cold-wake prompt.
 struct ListeningWakeGreeting {
@@ -101,15 +141,19 @@ ListeningWakeGreeting listening_wake;
 // A listening acknowledgment has its own receipt and never owns a TTS sentence.
 struct QuestionCue {
     std::string sentence;
+    S31QuestionCueDecoder decoder;
     uint32_t token = 0;
     uint32_t sample = 0;
     uint32_t revision = 0;
     size_t offset = 0;
     int clip = -1;
+    int first_clip = -1;
     int elapsed_ms = -1;
     int tail_ms = -1;
     int end_ms = -1;
     int answer_ready_ms = -1;
+    uint32_t dma_samples = 0;
+    uint32_t dma_at = 0;
     int64_t origin_us = 0;
     int64_t play_at_us = 0;
     int64_t expected_audio_us = 0;
@@ -119,7 +163,14 @@ struct QuestionCue {
     bool end_pending = false;
     bool in_flight = false;
     bool playing = false;
+    bool dma_reported = false;
     const char* end_reason = nullptr;
+
+    void UpdateDma(uint32_t completed) {
+        const auto descriptors = std::min<uint32_t>(completed - dma_at, S31TxDrain::kDescriptorCount);
+        dma_samples -= std::min(dma_samples, descriptors * uint32_t(kGreetingDmaSamples));
+        dma_at = completed;
+    }
 
     void Cancel(const char* reason = "CANCELLED") {
         if (!active) return;
@@ -139,12 +190,12 @@ int64_t QuestionCueLengthUs(unsigned clip) {
     return S31QuestionCues::kClips[clip].size * int64_t(1000000) / S31QuestionCues::kRate;
 }
 
-unsigned PhrasesNear(int64_t available, bool must_fit = false) {
+unsigned PhrasesNear(int64_t available, bool must_fit = false, unsigned eligible = kAllPhrases) {
     int64_t costs[kPhraseCount];
     int64_t best = INT64_MAX;
     for (unsigned i = 0; i < kPhraseCount; ++i) {
         const auto lead = available - QuestionCueLengthUs(i);
-        if (must_fit && lead < 0) {
+        if (!(eligible & (1u << i)) || (must_fit && lead < 0)) {
             costs[i] = -1;
             continue;
         }
@@ -176,22 +227,34 @@ struct OwnerPlaybackPause {
     std::string cut_sentence;
     uint32_t cut_generation = 0;
     uint32_t cut_ticket = 0;
+    uint32_t peer_match_sample = 0;
+    int64_t peer_match_us = 0;
     uint32_t cut_after = 0;
     bool cut_fenced = false;
     int64_t cut_detection_us = 0;
+    AudioService::OwnerPauseEvent cut_receipt;
 
     // Begin the hardware drain fence only once the last old writer has retired.
-    void ObserveCutDrain(bool writer_retired) {
-        if (!cut_detection_us || !writer_retired) return;
+    bool ObserveCutDrain(bool writer_retired, uint32_t sample) {
+        if (!cut_detection_us || !writer_retired) return false;
         const auto completed = S31TxDrain::Completed();
         if (!cut_fenced) {
             cut_after = completed;
             cut_fenced = true;
         } else if (S31TxDrain::Complete(cut_after, completed)) {
+            const auto elapsed = (esp_timer_get_time() - cut_detection_us) / 1000;
             ESP_LOGW("AudioService", "S31_WAKE_CUT_DRAIN ticket=%lu elapsed_ms=%lld",
-                     static_cast<unsigned long>(cut_ticket), (esp_timer_get_time() - cut_detection_us) / 1000);
+                     static_cast<unsigned long>(cut_ticket), elapsed);
             cut_detection_us = 0;
+            cut_receipt.sample = sample;
+            cut_receipt.phase = "named_drained";
+            cut_receipt.elapsed_ms = elapsed;
+            if (events.size() >= 8) events.pop_front();
+            events.push_back(std::move(cut_receipt));
+            cut_receipt = {};
+            return true;
         }
+        return false;
     }
     bool armed = true;
     uint32_t next = 0;
@@ -298,6 +361,23 @@ constexpr size_t kBacklogFrames = 640;  // 12.8 s at the negotiated 20 ms.
 #endif
 
 #define TAG "AudioService"
+
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+S31PlaybackFace::Source S31PlaybackFace::Current() {
+    auto write = face_write.load(std::memory_order_acquire);
+    if (!write)
+        return Source::Silent;
+    const auto sent_at_write = face_tx_completed.load(std::memory_order_relaxed);
+    const auto now = uint32_t(esp_timer_get_time() / 1000) & kFaceTimeMask;
+    if (((now - (write & kFaceTimeMask)) & kFaceTimeMask) < kFaceTailLimitMs &&
+        !S31TxDrain::Complete(sent_at_write, S31TxDrain::Completed()))
+        return static_cast<Source>(write >> 30);
+    // Never clear a write published while the LCD was evaluating the old tail.
+    if (!face_write.compare_exchange_strong(write, 0, std::memory_order_acq_rel))
+        return static_cast<Source>(write >> 30);
+    return Source::Silent;
+}
+#endif
 
 AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
 
@@ -420,6 +500,8 @@ void AudioService::Initialize(AudioCodec* codec) {
             std::lock_guard<std::mutex> lock(audio_queue_mutex_);
             greeting.latest_detection_us = esp_timer_get_time();
             greeting.latest_detection_sample = capture_sample_end_;
+            S31WakeEvidence::Get().Decision("LOCAL_MATCH", capture_sample_end_,
+                                              uint32_t(greeting.latest_detection_us / 1000));
         }
 #endif
         xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
@@ -656,6 +738,10 @@ void AudioService::AudioInputTask() {
             int samples = 160;  // 10ms
             std::vector<int16_t> data;
             if (ReadAudioData(data, 16000, samples)) {
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                S31WakeEvidence::Get().Mic(data.data(), data.size(), codec_->input_channels(),
+                                          uint32_t(esp_timer_get_time() / 1000));
+#endif
                 audio_engine_->Feed(std::move(data));
                 continue;
             }
@@ -684,9 +770,29 @@ void AudioService::AudioOutputTask() {
         }
 
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-        if (greeting.active >= 0 && !greeting.interrupt_ticket && !listening_wake.ticket && !audio_playback_queue_.empty() &&
-            !(owner_pause.current.ticket && owner_pause.current.sentence.empty()))
-            greeting.Cancel();
+        if (greeting.active >= 0 && !audio_playback_queue_.empty()) {
+            if (greeting_handoff_answer && audio_playback_queue_.front().remote_tts) {
+                // The first decoded answer takes ownership at a write boundary.
+                // Preserve the real render boundary for ASR after a shorter prompt.
+                if (listening_wake.ticket && !listening_wake.ready) {
+                    listening_wake.played = greeting.first_write_us != 0;
+                    listening_wake.first_audio_ms = listening_wake.played
+                        ? (greeting.first_write_us - greeting.detected_us) / 1000 : -1;
+                    listening_wake.playback_end_sample = capture_sample_end_;
+                    listening_wake.ready = true;
+                    if (callbacks_.on_send_queue_available) callbacks_.on_send_queue_available();
+                }
+                ESP_LOGW(TAG, "S31_GREETING_HANDOFF clip=%d played=%d sample=%lu",
+                         greeting.active, int(greeting.first_write_us != 0),
+                         static_cast<unsigned long>(capture_sample_end_));
+                greeting.Cancel();
+                if (owner_pause.current.ticket && owner_pause.current.sentence.empty())
+                    owner_pause.Clear();
+            } else if (!greeting_handoff_answer && !greeting.interrupt_ticket && !listening_wake.ticket &&
+                       !(owner_pause.current.ticket && owner_pause.current.sentence.empty())) {
+                greeting.Cancel();
+            }
+        }
         if (greeting.active >= 0) {
             if (owner_pause.current.ticket && owner_pause.current.sentence.empty()) {
                 const bool signal = owner_pause.Service(capture_sample_end_, esp_timer_get_time());
@@ -700,6 +806,7 @@ void AudioService::AudioOutputTask() {
             const auto& clip = WakePromptAudio::kClips[index];
             const int64_t detected = greeting.detected_us;
             const uint32_t listening_ticket = listening_wake.ticket;
+            const auto interrupt_ticket = greeting.interrupt_ticket;
             const auto speech = s31_greeting_timing.NearOnset();
             if (!greeting.signed_cold && !owner_pause.enabled && !listening_ticket && greeting.first_write_us && speech) {
                 const size_t written_samples = greeting.offset;
@@ -746,6 +853,15 @@ void AudioService::AudioOutputTask() {
             for (size_t i = 0; i < count; ++i)
                 output_slice[i] = DecodeGreetingSample(clip.data[greeting.offset + i]);
             std::fill(output_slice.begin() + count, output_slice.end(), 0);
+            const bool first_write = !greeting.first_write_us;
+            const auto selected_remaining = greeting.selected_remaining;
+            greeting.first_write_pending = first_write;
+            const auto cold_ticket = greeting.signed_cold && cold_greeting_end.detection_us == detected
+                ? cold_greeting_end.ticket : 0;
+            if (cold_ticket) {
+                cold_greeting_end.write_in_flight = true;
+                S31ColdGreetingDma::WatchWrite(cold_ticket);
+            }
             output_in_flight_ = true;
             lock.unlock();
             if (!codec_->output_enabled()) {
@@ -759,9 +875,27 @@ void AudioService::AudioOutputTask() {
                 [](int16_t v) { return v >= 16 || v <= -16; });
             last_output_time_ = std::chrono::steady_clock::now();
             lock.lock();
+            if (cold_ticket && cold_greeting_end.ticket == cold_ticket)
+                cold_greeting_end.write_in_flight = false;
+            if (first_write && audible) {
+                // Commit what reached the codec even if a newer wake was
+                // received while this write was in flight.
+                greeting.remaining = selected_remaining;
+                greeting.opening_played = true;
+                greeting.save_pending = greeting.save_pending || greeting.last != index;
+                greeting.last = index;
+                ESP_LOGW(TAG, "S31_GREETING_WRITE clip=%d remaining=%u elapsed_ms=%lld listening=%lu interrupt=%lu",
+                         index, unsigned(__builtin_popcount(greeting.remaining)), (now - detected) / 1000,
+                         static_cast<unsigned long>(listening_ticket), static_cast<unsigned long>(interrupt_ticket));
+            }
+            greeting.first_write_pending = false;
+            if (greeting.armed && greeting.signed_cold && greeting.active < 0)
+                PlayPendingWakeGreetingLocked();
             bool ended = false;
             int64_t max_gap = 0, finished_first_write = 0;
             if (greeting.active == index && greeting.detected_us == detected) {
+                if (wrote && (audible || greeting.first_write_us))
+                    MarkVoiceWrite(S31PlaybackFace::Source::Greeting);
                 if (audible && !greeting.first_write_us) {
                     greeting.first_write_us = now;
                     if (greeting.interrupt_ticket)
@@ -809,13 +943,18 @@ void AudioService::AudioOutputTask() {
                     listening_wake.first_audio_ms = finished_first_write > 0
                         ? (finished_first_write - detected) / 1000 : -1;
                     listening_wake.played = retired && finished_first_write > 0;
-                    if (listening_wake.played)
+                    if (listening_wake.played) {
                         listening_wake.playback_end_sample = capture_sample_end_;
+                        greeting.capture_played_through = capture_sample_end_;
+                        greeting.playback_end_known = true;
+                    }
                     listening_wake.ready = true;
                     listening_resumed = true;
                 }
             }
             output_in_flight_ = false;
+            if (greeting.active < 0 && greeting.armed)
+                PlayPendingWakeGreetingLocked();
             const bool drained = MarkPlaybackDrainedLocked();
             audio_queue_cv_.notify_all();
             lock.unlock();
@@ -927,13 +1066,7 @@ void AudioService::AudioOutputTask() {
                     current = barge_output != S31LocalBarge::Output::Stop;
                     if (barge_output == S31LocalBarge::Output::Park)
                         packed = audio_decode_queue_.size() + audio_playback_queue_.size() + 1;
-                    if (barge_output == S31LocalBarge::Output::Legacy && owner_pause.named_cut) {
-                        auto& level = S31WakePlaybackGain::Get();
-                        const int event = level.Scale(output_slice.data(), output_slice.size(),
-                                                      uint32_t(esp_timer_get_time() / 1000));
-                        if (event)
-                            ESP_LOGW(TAG, "S31_WAKE_PLAYBACK_LEVEL flags=%d ceiling_q8=%d", event, level.Ceiling());
-                    } else if (barge_output == S31LocalBarge::Output::Legacy && !owner_pause.enabled)
+                    if (barge_output == S31LocalBarge::Output::Legacy && !owner_pause.enabled)
 #endif
                     duck_.Scale(output_slice.data(), output_slice.size(), esp_timer_get_time());
                 }
@@ -954,8 +1087,26 @@ void AudioService::AudioOutputTask() {
 #endif
             }
             offset += count;
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            auto& flow = S31PlaybackFlow::Get();
+            uint32_t dma_before = 0;
+            if (task.remote_tts && task.capture_sequence) {
+                flow.Writing(generation, task.capture_sequence, count);
+                dma_before = S31TxDrain::Completed();
+            }
+            if (task.remote_tts) {
+                lock.lock();
+                if (generation == playback_generation_ && !remote_written_ &&
+                    question_cue.elapsed_ms >= 0 && question_cue.sentence == remote_sentence_)
+                    S31ColdGreetingDma::WatchAnswerWrite(question_cue.token);
+                lock.unlock();
+            }
+#endif
             const bool written = codec_->OutputDataVerified(output_slice);
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            if (task.remote_tts)
+                flow.Written(generation, task.capture_sequence, count, written, dma_before,
+                             uint32_t(esp_timer_get_time() / 1000));
             if (written && task.remote_tts) {
                 lock.lock();
                 if (generation == playback_generation_)
@@ -966,19 +1117,51 @@ void AudioService::AudioOutputTask() {
             if (written && task.remote_tts && callbacks_.on_first_remote_write) {
                 const int64_t completed_us = esp_timer_get_time();
                 lock.lock();
-                if (generation == playback_generation_ && !remote_written_ && !remote_sentence_.empty()
-                    && std::any_of(output_slice.begin(), output_slice.end(),
-                                   [](int16_t v) { return v >= 16 || v <= -16; })) {
+                const bool current = generation == playback_generation_ && !remote_sentence_.empty();
+                const bool audible = current && (remote_written_ ||
+                    std::any_of(output_slice.begin(), output_slice.end(),
+                                [](int16_t v) { return v >= 16 || v <= -16; }));
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                if (audible && !(owner_pause.cut_generation == generation &&
+                                 owner_pause.cut_sentence == remote_sentence_))
+                    MarkVoiceWrite(S31PlaybackFace::Source::Answer);
+#endif
+                if (audible && !remote_written_) {
                     remote_written_ = true;
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                    if (owner_pause.cut_generation != generation || owner_pause.cut_sentence != remote_sentence_)
+                        greeting.opening_played = false;
+                    S31WakeEvidence::Get().Begin(remote_sentence_, generation);
+                    const bool cue_matches = question_cue.origin_us && question_cue.sentence == remote_sentence_;
+                    const auto cue_sample = question_cue.sample;
+                    const int cue_tail = question_cue.tail_ms;
+                    const int answer_ready = question_cue.answer_ready_ms;
+                    question_cue.UpdateDma(S31TxDrain::Completed());
+                    const int cue_dma = question_cue.dma_samples / 16;
+                    const int answer_write = cue_matches ? (completed_us - question_cue.origin_us) / 1000 : -1;
+#endif
                     auto session = remote_session_, sentence = remote_sentence_;
                     const int64_t elapsed_ms = remote_end_us_ > 0 && completed_us >= remote_end_us_
                         ? (completed_us - remote_end_us_) / 1000 : -1;
                     lock.unlock();
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                    flow.Audible(generation);
+#endif
                     callbacks_.on_first_remote_write(std::move(session), std::move(sentence), generation, elapsed_ms);
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+                    if (cue_matches)
+                        ESP_LOGI(TAG, "S31_CUE_HANDOFF sample=%lu ready_ms=%d first_ms=%d tail_ms=%d cue_dma_ms=%d",
+                                 static_cast<unsigned long>(cue_sample), answer_ready, answer_write, cue_tail, cue_dma);
+#endif
                 } else {
                     lock.unlock();
                 }
             }
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            if (task.remote_tts && task.capture_sequence && callbacks_.on_send_queue_available &&
+                    flow.Due(uint32_t(esp_timer_get_time() / 1000)))
+                callbacks_.on_send_queue_available();
+#endif
             if (first_write_us != 0) {
                 first_write_generation = generation;
                 ESP_LOGI(TAG, "PLAYBACK_FIRST_WRITE generation=%lu at_us=%lld",
@@ -994,7 +1177,8 @@ void AudioService::AudioOutputTask() {
         lock.lock();
         const bool current_output = generation == playback_generation_ && !service_stopped_.load();
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-        owner_pause.ObserveCutDrain(true);
+        if (owner_pause.ObserveCutDrain(true, capture_sample_end_) &&
+            callbacks_.on_send_queue_available) callbacks_.on_send_queue_available();
 #endif
 #if CONFIG_USE_SERVER_AEC
         /* Record the timestamp for server AEC */
@@ -1055,6 +1239,9 @@ void AudioService::OpusCodecTask() {
             task.type = kAudioTaskTypeDecodeToPlaybackQueue;
             task.timestamp = packet->timestamp;
             task.remote_tts = packet->remote_tts;
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            task.capture_sequence = packet->capture_sequence;
+#endif
             task.playback_id = packet->playback_id;
             task.media_position_ms = packet->media_position_ms;
 
@@ -1105,9 +1292,14 @@ void AudioService::OpusCodecTask() {
             lock.lock();
             const bool current_decode =
                 generation == playback_generation_ && !service_stopped_.load();
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+            if (current_decode && task.remote_tts)
+                S31PlaybackFlow::Get().Decoded(generation, task.capture_sequence, packet->frame_duration,
+                                                decoded ? task.pcm.size() : 0);
+#endif
             if (decoded && current_decode) {
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-                if (task.remote_tts && question_cue.active && question_cue.revision &&
+                if (task.remote_tts && question_cue.origin_us &&
                     remote_sentence_ == question_cue.sentence && question_cue.answer_ready_ms < 0) {
                     question_cue.answer_ready_ms = (esp_timer_get_time() - question_cue.origin_us) / 1000;
                 }
@@ -1406,6 +1598,24 @@ void AudioService::QueueEncodeLocked(AudioTaskType type, std::vector<int16_t>&& 
         }
         task.capture_sample_end = capture_sample_end_;
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+        if (short_capture_ && cold_greeting_end.ticket && cold_greeting_end.clip >= 0 &&
+            !cold_greeting_end.ready && !cold_greeting_end.write_in_flight &&
+            (greeting.active < 0 || greeting.detected_us != cold_greeting_end.detection_us)) {
+            const auto played_at = S31ColdGreetingDma::CompletedUs(cold_greeting_end.ticket);
+            if (played_at > 0 && captured_at >= played_at) {
+                // The prefix and live microphone use the same timestamped
+                // frame path. Clamp to its start if earlier PCM was discarded.
+                const auto samples_since = (captured_at - played_at) * 16000 / 1000000;
+                cold_greeting_end.sample = task.capture_sample_end -
+                    uint32_t(std::min<int64_t>(task.pcm.size(), samples_since));
+                cold_greeting_end.ready = true;
+                if (greeting.signed_cold && greeting.detected_us == cold_greeting_end.detection_us) {
+                    greeting.capture_played_through = cold_greeting_end.sample;
+                    greeting.playback_end_known = true;
+                }
+                if (callbacks_.on_send_queue_available) callbacks_.on_send_queue_available();
+            }
+        }
         if (question_cue.active) {
             const bool user_voice = captured_at > question_cue.origin_us + 220000 &&
                 voice_detected_.load() && codec_->RecentNearSpeech();
@@ -1416,8 +1626,14 @@ void AudioService::QueueEncodeLocked(AudioTaskType type, std::vector<int16_t>&& 
                 audio_queue_cv_.notify_all();
             }
         }
-        owner_pause.ObserveCutDrain(!output_in_flight_);
+        if (owner_pause.ObserveCutDrain(!output_in_flight_, capture_sample_end_) &&
+            callbacks_.on_send_queue_available) callbacks_.on_send_queue_available();
         StartInterruptGreetingLocked();
+        if (short_capture_ && remote_written_) {
+            S31PlaybackFlow::Get().Residual(task.pcm.data(), task.pcm.size(), uint32_t(captured_at / 1000));
+            S31WakeEvidence::Get().Afe(task.pcm.data(), task.pcm.size(), capture_sample_end_,
+                                       uint32_t(captured_at / 1000), IsWakeWordRunning());
+        }
         if (owner_pause.enabled && short_capture_) {
             const bool retired = owner_pause.current.ticket && !output_in_flight_ &&
                 owner_pause.Service(capture_sample_end_, esp_timer_get_time());
@@ -1428,7 +1644,7 @@ void AudioService::QueueEncodeLocked(AudioTaskType type, std::vector<int16_t>&& 
             // The weaker vote still requires paired DMA-reference evidence from
             // two independent, pitched windows, plus the AFE voice decision.
             const bool near = codec_->RecentNearSpeech() || (remote &&
-                S31WakePlaybackGain::Get().RecentNearVoice(esp_timer_get_time() / 1000));
+                S31NearVoice::Get().Recent(esp_timer_get_time() / 1000));
             // Require both the echo-screened microphone and the AFE voice decision.
             // The captured prefix preserves the beginning of a real interruption.
             const bool confirmed_near = (local || remote) && near && voice_detected_.load();
@@ -1512,6 +1728,7 @@ uint32_t AudioService::BeginColdWake() {
     ++capture_format_epoch_;
     audio_encode_queue_.clear();
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    greeting.opening_played = false;
     // A fresh audio connection starts its continuity counter at zero.
     // Losses after this point still advance the counter before transmission.
     capture_gap_generation_ = 0;
@@ -1525,6 +1742,12 @@ uint32_t AudioService::BeginColdWake() {
     const auto now = esp_timer_get_time();
     const auto token = cold_wake_.Begin(now);
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    cold_greeting_end = {};
+    if (greeting.armed && greeting.signed_cold) {
+        cold_greeting_end.ticket = token;
+        cold_greeting_end.detection_us = greeting.detected_us;
+    }
+    S31ColdGreetingDma::Begin(cold_greeting_end.ticket);
     wake_prefix.Clear();
     if (greeting.armed) wake_prefix.Begin(token, now);
 #endif
@@ -1578,6 +1801,8 @@ void AudioService::FinishColdWake(uint32_t token) {
 void AudioService::CancelColdWake() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    cold_greeting_end = {};
+    S31ColdGreetingDma::Begin(0);
     wake_prefix.Clear();
 #endif
     if (cold_wake_.Token() || wake_handoff_) {
@@ -1602,8 +1827,10 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
     if (expected_generation != UINT32_MAX && expected_generation != playback_generation_)
         return false;
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-    if (packet->remote_tts && S31LocalBarge::Get().Stopped())
+    if (packet->remote_tts && S31LocalBarge::Get().Stopped()) {
+        S31PlaybackFlow::Get().Drop(playback_generation_, packet->capture_sequence, packet->frame_duration);
         return true;
+    }
 #endif
     const uint32_t generation = playback_generation_;
     if (audio_decode_queue_.size() >= static_cast<size_t>(packet->frame_duration == 20 ? 3 : 1) * MAX_DECODE_PACKETS_IN_QUEUE) {
@@ -1625,6 +1852,10 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
         return false;
     }
     playback_drained_notified_ = false;
+#ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
+    if (packet->remote_tts)
+        S31PlaybackFlow::Get().Accepted(generation, packet->capture_sequence, packet->frame_duration);
+#endif
     audio_decode_queue_.push_back(std::move(packet));
     audio_queue_cv_.notify_all();
     return true;
@@ -1815,6 +2046,9 @@ void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ =
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
 void AudioService::ArmWakeGreeting() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    greeting_handoff_answer = false;
+    if (greeting.active >= 0)
+        greeting.Cancel();
     greeting.detected_us = greeting.latest_detection_us;
     greeting.signed_cold = true;
     greeting.armed = greeting.detected_us > 0 && codec_->output_sample_rate() == WakePromptAudio::kRate;
@@ -1825,13 +2059,29 @@ void AudioService::PlayPendingWakeGreeting() {
     PlayPendingWakeGreetingLocked();
 }
 
+bool AudioService::TakeColdGreetingEnd(uint32_t& ticket, uint32_t& playback_end_sample, int& clip) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (!cold_greeting_end.ready) return false;
+    ticket = cold_greeting_end.ticket;
+    playback_end_sample = cold_greeting_end.sample;
+    clip = cold_greeting_end.clip;
+    cold_greeting_end = {};
+    S31ColdGreetingDma::Begin(0);
+    return true;
+}
+
 bool AudioService::PlayPendingWakeGreetingLocked() {
-    if (!greeting.armed || !IsAudioProcessorRunning() || service_stopped_.load()) return false;
+    if (!greeting.armed || greeting.first_write_pending ||
+        (!greeting.signed_cold && !IsAudioProcessorRunning()) || service_stopped_.load()) return false;
     greeting.armed = false;
     question_cue.Cancel();
-    const int index = NextPhrase(greeting.remaining, greeting.last);
-    greeting.save_pending = greeting.save_pending || greeting.last != index;
-    greeting.last = greeting.active = index;
+    greeting.selected_remaining = greeting.remaining;
+    greeting.active = NextPhrase(greeting.selected_remaining, greeting.last);
+    greeting.capture_open = greeting.signed_cold ? capture_sample_end_ : greeting.latest_detection_sample;
+    greeting.playback_end_known = false;
+    if (greeting.signed_cold && cold_greeting_end.ticket &&
+        greeting.detected_us == cold_greeting_end.detection_us)
+        cold_greeting_end.clip = greeting.active;
     greeting.offset = 0;
     greeting.first_write_us = 0;
     greeting.previous_write_us = greeting.max_write_gap_us = 0;
@@ -1841,9 +2091,36 @@ bool AudioService::PlayPendingWakeGreetingLocked() {
     return true;
 }
 
+bool AudioService::AcceptLocalWake() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (greeting.latest_detection_us <= greeting.admitted_local_detection_us)
+        return false;
+    greeting.admitted_local_detection_us = greeting.latest_detection_us;
+    return true;
+}
+
+bool AudioService::IsOpeningWakeRepeat() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return IsOpeningWakeRepeatLocked(greeting.latest_detection_us, true);
+}
+
+bool AudioService::IsOpeningWakeRepeatLocked(int64_t detected, bool local_detection) const {
+    if (interrupt_greeting.ticket &&
+        detected - interrupt_greeting.detection_us < kSameWakeDetectionUs) return true;
+    if (greeting.active < 0 && !greeting.first_write_pending) return false;
+    if (detected - greeting.detected_us < kSameWakeDetectionUs) return true;
+    // An active greeting needs independent microphone evidence before a
+    // board match can replace it. The peer already checks the audio it matched.
+    return local_detection && !codec_->RecentNearSpeech() &&
+           !S31NearVoice::Get().Recent(detected / 1000);
+}
+
 bool AudioService::BeginListeningWakeGreeting(uint32_t ticket, uint32_t& capture_before) {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-    if (!ticket || listening_wake.ticket || greeting.active >= 0 || cold_wake_.Token() ||
+    const uint32_t after_greeting = greeting.latest_detection_sample - greeting.capture_played_through;
+    const bool new_detection = greeting.playback_end_known && after_greeting && after_greeting < 0x80000000u;
+    if (!ticket || listening_wake.ticket || greeting.active >= 0 || greeting.first_write_pending || cold_wake_.Token() ||
+        (owner_pause.wake_flow && greeting.opening_played && !new_detection) ||
         !short_capture_ || codec_->output_sample_rate() != WakePromptAudio::kRate ||
         greeting.latest_detection_us <= 0)
         return false;
@@ -1854,6 +2131,7 @@ bool AudioService::BeginListeningWakeGreeting(uint32_t ticket, uint32_t& capture
         greeting.armed = false;
         return false;
     }
+    greeting_handoff_answer = false;
     capture_before = owner_pause.wake_flow ? greeting.latest_detection_sample : capture_sample_end_;
     if (owner_pause.wake_flow) {
         owner_pause.armed = true;
@@ -1892,7 +2170,7 @@ void AudioService::CancelListeningWakeGreeting(uint32_t ticket) {
 }
 
 bool AudioService::PlayQuestionCue(uint32_t speech_end, const std::string& sentence,
-                                   uint32_t expected_audio_ms, uint32_t revision) {
+                                   uint32_t expected_audio_ms, uint32_t revision, uint32_t fit_ms) {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     const bool revise = sentence == question_cue.sentence;
     if (sentence.empty() || service_stopped_.load() ||
@@ -1908,7 +2186,7 @@ bool AudioService::PlayQuestionCue(uint32_t speech_end, const std::string& sente
         for (const auto& end : speech_ends)
             if (end.sample == speech_end && end.time_us > origin)
                 origin = end.time_us;
-        if (question_cue.active && origin <= question_cue.origin_us)
+        if (origin <= question_cue.origin_us)
             return false;
     }
     const auto now = esp_timer_get_time();
@@ -1924,11 +2202,19 @@ bool AudioService::PlayQuestionCue(uint32_t speech_end, const std::string& sente
         question_cue.sentence = sentence;
         question_cue.sample = speech_end;
         question_cue.origin_us = origin;
+        question_cue.dma_at = S31TxDrain::Completed();
+        S31ColdGreetingDma::BeginCue(question_cue.token);
     }
     question_cue.active = true;
     question_cue.revision = revision;
     question_cue.expected_audio_us = expected;
-    question_cue.play_at_us = origin + kLegacyQuestionCueDelayUs;
+    const bool immediate = !expected && S31GreetingHandoff::question_cue_immediate.load();
+    question_cue.play_at_us = immediate ? now : origin + kLegacyQuestionCueDelayUs;
+    if (immediate && fit_ms && question_cue.clip < 0) {
+        const auto available = question_choices ? question_choices : kAllPhrases;
+        question_cue.clip = NextPhrase(question_choices, last_question_clip,
+                                      PhrasesNear(int64_t(fit_ms) * 1000, false, available));
+    }
     if (revision) {
         const auto available = expected - now - kQuestionCueHandoffSlackUs;
         const auto fitting = PhrasesNear(available, true);
@@ -1995,11 +2281,19 @@ bool AudioService::WriteQuestionCueSliceLocked(std::unique_lock<std::mutex>& loc
     }
 
     const auto& clip = S31QuestionCues::kClips[question_cue.clip];
+    const auto dma_before = S31TxDrain::Completed();
+    question_cue.UpdateDma(dma_before);
+    if (question_cue.dma_samples >= kQuestionCueDmaSamples) {
+        // Only a short local slice can be ahead of the real answer. The
+        // decoder can wake this wait immediately with the first body PCM.
+        audio_queue_cv_.wait_for(lock, std::chrono::milliseconds(2));
+        return true;
+    }
     const auto token = question_cue.token;
     const size_t count = std::min(kGreetingDmaSamples, clip.size - question_cue.offset);
     pcm.resize(kGreetingDmaSamples);
     for (size_t i = 0; i < count; ++i)
-        pcm[i] = DecodeGreetingSample(clip.data[question_cue.offset + i]);
+        pcm[i] = question_cue.decoder.Next(clip.data, question_cue.offset + i);
     std::fill(pcm.begin() + count, pcm.end(), 0);
     question_cue.in_flight = true;
     output_in_flight_ = true;
@@ -2009,6 +2303,7 @@ bool AudioService::WriteQuestionCueSliceLocked(std::unique_lock<std::mutex>& loc
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
         codec_->EnableOutput(true);
     }
+    S31ColdGreetingDma::WatchCueWrite(token);
     const bool wrote = codec_->OutputDataVerified(pcm);
     const auto written = esp_timer_get_time();
     last_output_time_ = std::chrono::steady_clock::now();
@@ -2021,20 +2316,26 @@ bool AudioService::WriteQuestionCueSliceLocked(std::unique_lock<std::mutex>& loc
     uint32_t sample = 0;
     if (question_cue.token == token) {
         question_cue.in_flight = false;
+        if (wrote) question_cue.dma_samples += kGreetingDmaSamples;
+        question_cue.UpdateDma(S31TxDrain::Completed());
+        if (wrote && question_cue.active && (audible || question_cue.elapsed_ms >= 0))
+            MarkVoiceWrite(S31PlaybackFace::Source::Cue);
         if (audible)
             question_cue.tail_ms = (written - question_cue.origin_us) / 1000;
         if (audible && question_cue.elapsed_ms < 0) {
             question_cue.elapsed_ms = (written - question_cue.origin_us) / 1000;
+            question_cue.first_clip = question_cue.clip;
             receipt = question_cue.receipt_pending = true;
             elapsed = question_cue.elapsed_ms;
             selected = question_cue.clip;
             sample = question_cue.sample;
         }
         question_cue.offset += count;
-        if (!wrote)
+        if (!wrote) {
             question_cue.Cancel("FAILED");
-        else if (question_cue.offset == clip.size)
+        } else if (question_cue.active && question_cue.offset == clip.size) {
             question_cue.Cancel("COMPLETE");
+        }
         tail_receipt = question_cue.end_pending && (question_cue.revision || question_cue.tail_ms >= 0);
     }
     output_in_flight_ = false;
@@ -2050,12 +2351,31 @@ bool AudioService::WriteQuestionCueSliceLocked(std::unique_lock<std::mutex>& loc
     return true;
 }
 
+bool AudioService::TakeQuestionCueDma(uint32_t& sample, int& clip, int& cue_first_ms,
+                                      int& cue_end_ms, int& answer_first_ms, int& gap_ms) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (!question_cue.token || question_cue.active || question_cue.in_flight ||
+        question_cue.dma_reported || question_cue.elapsed_ms < 0)
+        return false;
+    const auto times = S31ColdGreetingDma::CueTimes(question_cue.token);
+    if (!times.first || !times.last || !times.answer)
+        return false;
+    question_cue.dma_reported = true;
+    sample = question_cue.sample;
+    clip = question_cue.first_clip;
+    cue_first_ms = int((times.first - question_cue.origin_us) / 1000);
+    cue_end_ms = int((times.last - question_cue.origin_us) / 1000);
+    answer_first_ms = int((times.answer - question_cue.origin_us) / 1000);
+    gap_ms = int((times.answer - times.last) / 1000);
+    return true;
+}
+
 bool AudioService::TakeQuestionCueWrite(bool ended, uint32_t& speech_end, std::string& sentence,
                                          int& clip, int& elapsed_ms, const char*& reason,
                                          uint32_t& revision, int& answer_ready_ms) {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     if (ended) {
-        if (!question_cue.expected_audio_us || !question_cue.end_pending || question_cue.in_flight)
+        if (!question_cue.end_pending || question_cue.in_flight)
             return false;
         question_cue.end_pending = false;
         if (question_cue.tail_ms < 0 && !question_cue.revision) return false;
@@ -2066,7 +2386,7 @@ bool AudioService::TakeQuestionCueWrite(bool ended, uint32_t& speech_end, std::s
     speech_end = question_cue.sample;
     sentence = question_cue.sentence;
     const bool skipped = ended && question_cue.tail_ms < 0;
-    clip = skipped ? -1 : question_cue.clip;
+    clip = skipped ? -1 : question_cue.first_clip;
     elapsed_ms = ended ? (skipped ? question_cue.end_ms : question_cue.tail_ms) : question_cue.elapsed_ms;
     reason = ended ? question_cue.end_reason : nullptr;
     revision = question_cue.revision;
@@ -2085,6 +2405,11 @@ void AudioService::EnableOwnerPause(bool enabled, bool wake_flow) {
     owner_pause.stream_wake = false;
     owner_pause.named_cut = false;
     owner_pause.cut_sentence.clear();
+    owner_pause.cut_detection_us = 0;
+    owner_pause.cut_fenced = false;
+    owner_pause.cut_ticket = 0;
+    owner_pause.peer_match_us = 0;
+    owner_pause.cut_receipt = {};
     owner_pause.enabled = enabled;
     owner_pause.wake_flow = enabled && wake_flow;
     owner_pause.armed = true;
@@ -2104,14 +2429,16 @@ void AudioService::NamedWakeStopAcknowledged(const std::string& sentence) {
 void AudioService::StartInterruptGreetingLocked() {
     if (!interrupt_greeting.ticket) return;
     const auto age = esp_timer_get_time() - interrupt_greeting.detection_us;
-    if (age > 2000000 || !owner_pause.named_cut || service_stopped_.load()) {
+    if ((!S31GreetingHandoff::peer.load() && age > 2000000) ||
+        !owner_pause.named_cut || service_stopped_.load()) {
         interrupt_greeting = {};
         return;
     }
-    // An open answer also owns a STOP receipt. Leave the quiet interval intact until that
-    // receipt is sent. A naturally ended sentence or local cue may have no server STOP.
-    if (owner_pause.cut_detection_us || greeting.active >= 0 || !IsAudioProcessorRunning() ||
-        (!interrupt_greeting.stop_acknowledged && age < 550000)) return;
+    // New peers use the board's DMA fence. The independent server STOP
+    // receipt can travel concurrently with the replacement greeting.
+    if (owner_pause.cut_detection_us || greeting.active >= 0 || greeting.first_write_pending ||
+        !IsAudioProcessorRunning() ||
+        (!S31GreetingHandoff::peer.load() && !interrupt_greeting.stop_acknowledged && age < 550000)) return;
     greeting.armed = true;
     greeting.signed_cold = false;
     greeting.detected_us = interrupt_greeting.detection_us;
@@ -2136,31 +2463,77 @@ void AudioService::EnableRepeatWake(bool enabled) {
 }
 
 bool AudioService::HandleStreamWake(const std::string& session, const std::string& sentence,
-                                    uint32_t sample, uint32_t parent) {
+                                    uint32_t sample, uint32_t parent, uint32_t matched_sample) {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-    const uint32_t age = capture_sample_end_ - sample;
-    if (!owner_pause.stream_wake || !short_capture_ || age > 24000) return false;
+    const uint32_t age = capture_sample_end_ - matched_sample;
+    const auto now = esp_timer_get_time();
+    const auto reject = [&](const char* reason) {
+        S31WakeEvidence::Get().Decision(reason, sample, uint32_t(now / 1000));
+        return false;
+    };
+    if (!owner_pause.stream_wake || !short_capture_) return reject("PEER_INACTIVE");
+    if (age > 24000 || matched_sample - sample > 10240) return reject("PEER_EXPIRED");
+    const uint32_t from_local = matched_sample - greeting.latest_detection_sample;
+    const bool follows_local = greeting.latest_detection_us && now - greeting.latest_detection_us < 1800000 &&
+        (from_local < 6400 || from_local > UINT32_MAX - 6400);
+    if (follows_local) return reject("PEER_DUPLICATE");
+    if (!parent && sentence.empty()) {
+        if (greeting.playback_end_known) {
+            const uint32_t from_prompt_end = sample - greeting.capture_played_through;
+            if (!from_prompt_end || from_prompt_end >= 0x80000000u)
+                return reject("PEER_GREETING_SPAN");
+        } else if (greeting.opening_played) {
+            return reject("PEER_GREETING_UNCONFIRMED");
+        }
+        if (greeting.active >= 0 || greeting.first_write_pending ||
+            interrupt_greeting.ticket || listening_wake.ticket ||
+            cold_wake_.Token() || owner_pause.remote_open || !IsPlaybackDrainedLocked())
+            return reject("PEER_SCOPE");
+        greeting.latest_detection_us = now;
+        greeting.latest_detection_sample = sample;
+        owner_pause.peer_match_us = now;
+        owner_pause.peer_match_sample = matched_sample;
+        return true;
+    }
     if (parent) {
         // The app already checked the signed profile and live WebSocket session.
         if (!owner_pause.repeat_wake || !sentence.empty() || greeting.active < 0 ||
-            greeting.interrupt_ticket != parent) return false;
+            greeting.interrupt_ticket != parent) return reject("PEER_SCOPE");
     } else if (session != remote_session_ || sentence.empty() || sentence != remote_sentence_ ||
                !remote_written_ || greeting.active >= 0 ||
-               (!owner_pause.remote_open && IsPlaybackDrainedLocked()) ||
-               (owner_pause.cut_generation == playback_generation_ && owner_pause.cut_sentence == sentence)) return false;
-    const auto now = esp_timer_get_time();
+               (!owner_pause.remote_open && IsPlaybackDrainedLocked())) return reject("PEER_SCOPE");
+    if (!parent && owner_pause.cut_generation == playback_generation_ && owner_pause.cut_sentence == sentence)
+        return reject("PEER_DUPLICATE");
     if (owner_pause.last_named_us && now-owner_pause.last_named_us < 2400000) {
         const uint32_t distance = sample-owner_pause.last_named_sample;
-        if (distance >= 0x80000000u || distance < 3200) return false;
+        if (distance >= 0x80000000u || distance < 3200) return reject("PEER_DUPLICATE");
     }
     ESP_LOGW(TAG, "S31_PEER_WAKE age_samples=%lu parent=%lu",
              static_cast<unsigned long>(age), static_cast<unsigned long>(parent));
-    return HandleOwnerWakeLocked(!parent, now, sample);
+    const bool accepted = HandleOwnerWakeLocked(!parent, now, sample);
+    if (accepted) {
+        owner_pause.peer_match_us = now;
+        owner_pause.peer_match_sample = matched_sample;
+    }
+    S31WakeEvidence::Get().Decision(accepted ? "PEER_ACCEPTED" : "PEER_NO_PLAYBACK",
+                                    sample, uint32_t(now / 1000));
+    return accepted;
+}
+
+bool AudioService::SuppressPeerWakeDuplicate() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (!owner_pause.peer_match_us || esp_timer_get_time() - owner_pause.peer_match_us >= 1800000)
+        return false;
+    const uint32_t distance = greeting.latest_detection_sample - owner_pause.peer_match_sample;
+    return distance < 6400 || distance > UINT32_MAX - 6400;
 }
 
 bool AudioService::HandleOwnerWakeDuringPlayback(bool speaking) {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-    return HandleOwnerWakeLocked(speaking, greeting.latest_detection_us, greeting.latest_detection_sample);
+    const bool accepted = HandleOwnerWakeLocked(speaking, greeting.latest_detection_us, greeting.latest_detection_sample);
+    S31WakeEvidence::Get().Decision(accepted ? "LOCAL_ACCEPTED" : "LOCAL_NO_PLAYBACK",
+                                    greeting.latest_detection_sample, uint32_t(greeting.latest_detection_us / 1000));
+    return accepted;
 }
 
 bool AudioService::HandleOwnerWakeLocked(bool speaking, int64_t detected, uint32_t detected_sample) {
@@ -2169,13 +2542,15 @@ bool AudioService::HandleOwnerWakeLocked(bool speaking, int64_t detected, uint32
     const bool buffered_remote = !remote_sentence_.empty() && !IsPlaybackDrainedLocked() &&
                                  !local && !cue;
     if (owner_pause.named_cut && (local || cue || owner_pause.remote_open || buffered_remote)) {
-        if (local && (!greeting.first_write_us || detected - greeting.detected_us < kSameWakeDetectionUs))
+        if (local && IsOpeningWakeRepeatLocked(detected, detected == greeting.latest_detection_us))
             return true;
         const bool remote = !local && (owner_pause.remote_open || buffered_remote) && !remote_sentence_.empty();
         if (remote && owner_pause.cut_generation == playback_generation_ &&
             owner_pause.cut_sentence == remote_sentence_) return true;
         if (!local && !cue && !speaking && !remote_written_) return false;
         if (++owner_pause.next == 0) ++owner_pause.next;
+        S31GreetingHandoff::binding_wake.store(S31GreetingHandoff::peer.load());
+        greeting_handoff_answer = false;
         OwnerPauseEvent event{owner_pause.next, detected_sample,
                               local ? listening_wake.ticket : 0,
                               remote ? remote_sentence_ : "", "named_cut", true};
@@ -2192,14 +2567,16 @@ bool AudioService::HandleOwnerWakeLocked(bool speaking, int64_t detected, uint32
         if (cue) question_cue.Cancel();
         if (local) {
             if (listening_wake.ticket && !listening_wake.ready) {
-                listening_wake.played = false;
-                listening_wake.first_audio_ms = (greeting.first_write_us - greeting.detected_us) / 1000;
+                listening_wake.played = greeting.first_write_us != 0;
+                listening_wake.first_audio_ms = listening_wake.played
+                    ? (greeting.first_write_us - greeting.detected_us) / 1000 : -1;
+                listening_wake.playback_end_sample = detected_sample;
                 listening_wake.ready = true;
             }
             greeting.Cancel();
         }
-        if (event.parent_ticket) {
-            // Calling again while the acknowledgment itself speaks ends it and keeps input open.
+        if (event.parent_ticket && !S31GreetingHandoff::peer.load()) {
+            // Keep the older peer's stop-only repeat contract.
             interrupt_greeting = {};
             ESP_LOGW(TAG, "S31_REPEAT_WAKE_READY ticket=%lu parent=%lu",
                      static_cast<unsigned long>(event.ticket), static_cast<unsigned long>(event.parent_ticket));
@@ -2209,6 +2586,7 @@ bool AudioService::HandleOwnerWakeLocked(bool speaking, int64_t detected, uint32
         owner_pause.last_named_sample = detected_sample;
         owner_pause.last_named_us = esp_timer_get_time();
         owner_pause.cut_ticket = event.ticket;
+        owner_pause.cut_receipt = event;
         owner_pause.cut_detection_us = detected;
         owner_pause.cut_fenced = false;
         owner_pause.Clear();
@@ -2370,12 +2748,11 @@ bool AudioService::IsPlaybackIdle() {
 void AudioService::BeginRemoteSpeech(const std::string& session, const std::string& sentence) {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
-    if (session != remote_session_ || sentence != remote_sentence_)
-        S31WakePlaybackGain::Get().Begin(uint32_t(esp_timer_get_time() / 1000));
     owner_pause.remote_open = !sentence.empty();
+    greeting_handoff_answer = S31GreetingHandoff::admitted_start.exchange(false);
     if (interrupt_greeting.ticket && interrupt_greeting.sentence != sentence)
         interrupt_greeting = {};
-    greeting.Cancel();
+    if (!greeting_handoff_answer) greeting.Cancel();
     if (owner_pause.wake_flow && !owner_pause.current.ticket) {
         owner_pause.armed = true;
         owner_pause.quiet_since = 0;
@@ -2434,6 +2811,8 @@ void AudioService::ResetDecoder(const std::string& incoming_sentence) {
         duck_.Reset();
 #ifdef CONFIG_BOARD_TYPE_ESP_VOCAT_S31
         owner_pause.remote_open = false;
+        greeting_handoff_answer = false;
+        S31WakeEvidence::Get().End();
         if (owner_pause.current.ticket && !owner_pause.current.sentence.empty()) {
             owner_pause.Report("closed", capture_sample_end_);
             owner_pause.Clear();

@@ -72,6 +72,7 @@ public:
     bool TrySendCapture(std::unique_ptr<AudioStreamPacket>& packet);
     bool SendLocalBargeNotice(bool urgent, uint32_t sent_end);
     void AcceptAudioGap(uint32_t gap_id);
+    bool SendPlaybackFlowStatus(const char* json) { return SendText(json); }
     bool SendFirstAudioWritten(const std::string& sentence, uint32_t generation, int64_t elapsed_ms);
     virtual void SendWakeWordDetected(const std::string& wake_word);
     enum class WakeAdmission { Pending, Ready, Disconnected, Failed };
@@ -83,6 +84,9 @@ public:
     bool SupportsOwnerPause() const;
     bool SupportsWakeFlow() const;
     bool SendOwnerPauseEvents();
+    bool MatchesListeningWindow(const std::string& kind, uint32_t ticket) const;
+    bool SendListeningWindowAck(const std::string& kind, uint32_t ticket, const char* result);
+    bool SendColdGreetingEnd(uint32_t ticket, uint32_t playback_end_sample, int clip);
     bool SendListeningWakePrompt(uint32_t ticket, uint32_t capture_before, bool finished,
                                  bool played = false, int64_t first_audio_ms = -1);
     bool SendListeningWakePrompt(uint32_t ticket, uint32_t capture_before, bool finished,

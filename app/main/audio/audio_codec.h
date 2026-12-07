@@ -35,6 +35,10 @@ public:
     virtual void EnableOutput(bool enable);
 
     virtual void OutputData(std::vector<int16_t>& data);
+    // Only report success on boards able to verify actual output writes.
+    virtual bool OutputDataVerified(std::vector<int16_t>& data) { OutputData(data); return false; }
+    virtual bool SupportsPlaybackReceipt() const { return false; }
+    virtual bool RecentNearSpeech() const { return false; }
     virtual bool InputData(std::vector<int16_t>& data);
     virtual void Start();
 
